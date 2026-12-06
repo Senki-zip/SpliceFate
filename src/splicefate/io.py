@@ -163,6 +163,8 @@ def validate_config(c):
     extras=c['priors'].setdefault('extra_targets',[])
     if not isinstance(extras,list) or any(not isinstance(t,str) or not t.strip() for t in extras) or len(set(extras))!=len(extras):
         raise ValueError('priors.extra_targets must contain unique identifiers')
+    if not isinstance(c['priors'].setdefault('restrict_partners_to_splicing_factors',True),bool):
+        raise ValueError('priors.restrict_partners_to_splicing_factors must be boolean')
     if not isinstance(c['simulation'].setdefault('write_unchanged_cells',False),bool):
         raise ValueError('simulation.write_unchanged_cells must be boolean')
     threshold=c['simulation'].setdefault('min_delta_threshold',1e-4)
@@ -175,7 +177,13 @@ def validate_config(c):
             raise ValueError('simulation.'+key+' must be finite and positive')
     if not 0<c['model']['support_distance_quantile']<=1:raise ValueError('Invalid support_distance_quantile')
     from .composition import settings
+    iso_config=model.setdefault('isoform_state',{})
+    if not isinstance(iso_config,dict):
+        raise ValueError('model.isoform_state must be a mapping')
+    iso_config.setdefault('restrict_to_splicing_factors',True)
     iso=settings(c)
+    if not isinstance(iso['restrict_to_splicing_factors'],bool):
+        raise ValueError('model.isoform_state.restrict_to_splicing_factors must be boolean')
     for key in ['max_events_per_factor','min_branch_molecules','min_branch_cells','min_joint_cells','ridge','count_shrinkage']:
         if iso[key]<=0:raise ValueError('Positive model.isoform_state setting required: '+key)
     if type(iso['min_joint_bins']) is not int or iso['min_joint_bins']<1:

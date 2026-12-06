@@ -76,6 +76,7 @@ priors:
   min_event_cells: 8
   min_event_molecules: 20
   partner_hops: 1
+  restrict_partners_to_splicing_factors: true
   extra_targets: []
 binning:
   enabled: true
@@ -130,6 +131,7 @@ model:
     min_group_positive_gain_fraction: 0.6
   isoform_state:
     enabled: true
+    restrict_to_splicing_factors: true
     max_events_per_factor: 1
     max_branches: 4
     min_branch_molecules: 20

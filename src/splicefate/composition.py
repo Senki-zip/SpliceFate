@@ -9,7 +9,7 @@ import numpy as np
 from scipy.special import softmax
 
 
-DEFAULTS={'enabled':True,'max_events_per_factor':1,'max_branches':4,
+DEFAULTS={'enabled':True,'restrict_to_splicing_factors':True,'max_events_per_factor':1,'max_branches':4,
           'min_branch_molecules':20,'min_branch_cells':10,'min_joint_cells':20,'min_joint_bins':6,
           'count_shrinkage':2.,'ridge':10.}
 
@@ -54,7 +54,11 @@ def build_states(data,prior,X,c,bin_plan=None):
     if not cfg['enabled']:
         prior['isoform_states']=[];prior['composition_features']=[]
         return prior,X
-    by_gene={g:i for i,g in enumerate(prior['gene_ids'])};options={}
+    by_gene={g:i for i,g in enumerate(prior['gene_ids'])}
+    if cfg['restrict_to_splicing_factors'] and prior.get('splicing_factor_ids') is not None:
+        splicing_ids=set(prior['splicing_factor_ids'])
+        by_gene={g:i for g,i in by_gene.items() if prior['factor_ids'][i] in splicing_ids}
+    options={}
     for e,event in enumerate(data['events']):
         if event['gene'] not in by_gene or len(event['branches'])>cfg['max_branches']:continue
         C=data['C'][:,data['offsets'][e]:data['offsets'][e+1]].tocsc()

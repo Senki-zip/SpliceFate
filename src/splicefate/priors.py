@@ -69,12 +69,18 @@ def build_priors(data,c,output=None):
             raise ValueError('Prior database species/assembly differs from input configuration')
     identities=dict(db.execute('SELECT original_factor_id,canonical_factor_id FROM family_sharing_factor_identity').fetchall())
     factors={f:(g,s) for f,g,s in db.execute('SELECT factor_id,gene_id,gene_symbol FROM factors').fetchall()}
-    available=set(data['genes'].gene);expressed=set(data['genes'].gene[np.asarray(data['G'].sum(0)).ravel()>0])
+    expressed=set(data['genes'].gene[np.asarray(data['G'].sum(0)).ravel()>0])
+    has_splicing_table='candidate_splicing_factors' in names
+    splicing_catalog=None
+    if has_splicing_table:
+        catalog_ids={identities.get(f,f) for (f,) in db.execute('SELECT factor_id FROM candidate_splicing_factors').fetchall()}
+        splicing_catalog={f for f in catalog_ids if f in factors and factors[f][0] in expressed}
     targets=c['priors']['targets'];all_targets=targets==['ALL']
     extra=c['priors'].get('extra_targets',[])
     if all_targets:
-        seeds=sorted({identities.get(f,f) for (f,) in db.execute('SELECT factor_id FROM candidate_splicing_factors').fetchall()
-                      if factors[identities.get(f,f)][0] in expressed})
+        if splicing_catalog is None:
+            raise ValueError('ALL targets require a candidate_splicing_factors table')
+        seeds=sorted(splicing_catalog)
     else:
         seeds=[]
         for target in targets:
@@ -93,13 +99,18 @@ def build_priors(data,c,output=None):
         fid=next(iter(hits))
         if factors[fid][0] not in expressed:raise ValueError('Extra target not expressed: '+target)
         seeds.append(fid)
-    seeds=sorted(set(seeds))
+    seed_ids=set(seeds)
+    seeds=sorted(seed_ids)
+    restrict_partners=c['priors'].get('restrict_partners_to_splicing_factors',True)
+    allowed_factors=splicing_catalog | seed_ids if restrict_partners and splicing_catalog is not None else None
     # Keep evidence per source. No arbitrary multi-hop diffusion or motif inheritance via PPI.
     pair_evidence=collections.defaultdict(list)
     for a,b,source,rel,eid,score,construct,condition in db.execute('''SELECT factor_a,factor_b,source,relation_type,evidence_id,
        nontransferred_experiment_score,construct_change_flag,perturbation_keyword_flag
        FROM candidate_experiment_supported_protein_interactions''').fetchall():
+        a,b=identities.get(a,a),identities.get(b,b)
         if construct or condition or not a or not b or a==b:continue
+        if allowed_factors is not None and (a not in allowed_factors or b not in allowed_factors):continue
         if factors[a][0] not in expressed or factors[b][0] not in expressed:continue
         if source=='IntAct':
             allowed=['direct_physical','physical_association','covalent_binding']
@@ -115,6 +126,8 @@ def build_priors(data,c,output=None):
     complexes=collections.defaultdict(set)
     complex_view='candidate_curated_complex_memberships' if 'candidate_curated_complex_memberships' in names else 'mouse_curated_complex_memberships'
     for source,cid,fid in db.execute('SELECT source,complex_id,factor_id FROM '+complex_view+' WHERE factor_id IS NOT NULL').fetchall():
+        fid=identities.get(fid,fid)
+        if allowed_factors is not None and fid not in allowed_factors:continue
         if factors[fid][0] in expressed:complexes[(source,cid)].add(fid)
     for (source,cid),members in complexes.items():
         for a in members:
@@ -224,6 +237,8 @@ def build_priors(data,c,output=None):
             return list(candidates.values())
     generated=GeneratedEvents()
     result={'factor_ids':factor_ids,'gene_ids':gids,'symbols':[factors[f][1] for f in factor_ids],
+            'restrict_partners_to_splicing_factors':bool(restrict_partners),
+            'splicing_factor_ids':[f for f in factor_ids if splicing_catalog is None or f in splicing_catalog or f in seed_ids],
             'seed_factor_ids':seeds,'pairs':[{'members':list(k),'evidence':v} for k,v in selected_pairs.items()],
             'events':generated if output is not None else dict(generated.items()),
             'eligible_events':eligible,'matrices_scanned':len(mat),'assembly':assembly,
