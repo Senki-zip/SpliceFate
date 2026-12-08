@@ -89,6 +89,7 @@ binning:
 model:
   response: spline
   spline_knots: 0
+  nuisance_covariates: []
   state_ridge: 1.0
   ridge: 10.0
   interaction_ridge: 30.0

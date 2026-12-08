@@ -71,9 +71,14 @@ def validate_config(c):
             or c['model']['max_factors'] < 1 or c['model']['max_interactions'] < 0):
         raise ValueError('Invalid model budget')
     from .binning import DEFAULTS as bin_defaults
-    from .model import CLUSTER_DEFAULTS, GROUP_DEFAULTS
+    from .model import ALL_STATE_COVARIATES, CLUSTER_DEFAULTS, DEFAULT_NUISANCE_COVARIATES, GROUP_DEFAULTS
     bins=c.setdefault('binning',{})
     model=c['model']
+    covs=model.setdefault('nuisance_covariates',list(DEFAULT_NUISANCE_COVARIATES))
+    if (not isinstance(covs,list)
+            or any(not isinstance(cov,str) or cov not in ALL_STATE_COVARIATES for cov in covs)
+            or len(set(covs))!=len(covs)):
+        raise ValueError('model.nuisance_covariates must be a list of unique stage, batch, branch or context_time names')
     gates=model.setdefault('group_gates',{})
     if not isinstance(bins,dict) or not isinstance(gates,dict):
         raise ValueError('binning and model.group_gates must be mappings')

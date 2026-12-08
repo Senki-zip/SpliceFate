@@ -15,6 +15,8 @@ from .binning import CellSupport, settings as binning_settings
 
 HYBRID = 'single_sum_hybrid'
 HYBRID_SELECTION = 'all_passing_singles_hybrid'
+ALL_STATE_COVARIATES = ('stage', 'batch', 'branch', 'context_time')
+DEFAULT_NUISANCE_COVARIATES = ()
 GROUP_DEFAULTS = dict(min_group_rows=12, min_group_cell_ess=30., min_group_effective_rows=12.,
                       max_geometry_condition=10000., min_group_oob_gain=.005,
                       min_group_positive_gain_fraction=.6, min_group_penalized_gain=.05)
@@ -30,6 +32,15 @@ CLUSTER_DEFAULTS = dict(
 
 def hybrid_selection(c):
     return c['model'].get('selection_mode', HYBRID_SELECTION) == HYBRID_SELECTION
+
+
+def nuisance_covariates(c) -> tuple[str, ...]:
+    return tuple(c['model'].get('nuisance_covariates', DEFAULT_NUISANCE_COVARIATES))
+
+
+def _config_with_state_covariates(c, state):
+    covs = state.get('covariates', ALL_STATE_COVARIATES)
+    return {**c, 'model': {**c.get('model', {}), 'nuisance_covariates': list(covs)}}
 
 
 def observed_rows(counts, frame):
@@ -73,25 +84,30 @@ def standardized_time(frame,t,spec):
     return z
 
 
-def state_basis(frame,t,spec=None,observed=None):
+def state_basis(frame, t, spec=None, observed=None, covariates=ALL_STATE_COVARIATES):
     good=np.ones(len(frame),bool) if observed is None else np.asarray(observed,bool)
     fitting=spec is None
     if fitting:
         spec={'stages':sorted(frame.stage.unique()),'batches':sorted(frame.batch.unique()),
-              'branches':sorted(frame.branch.unique()),'context_time':{}}
+              'branches':sorted(frame.branch.unique()),'context_time':{},'covariates':list(covariates)}
         for branch in spec['branches']:
             ix=good & (frame.branch.to_numpy()==branch)
             values=np.asarray(t)[ix]
             spec['context_time'][str(branch)]=[float(values.mean()) if len(values) else 0.,
                                               max(float(values.std()),1e-6) if len(values) else 1.]
+    # Specs saved before covariates were configurable used the full basis.
+    covs=spec.get('covariates',ALL_STATE_COVARIATES)
     columns=[np.ones(len(frame))];names=['intercept']
     for key,cats in [('stage',spec['stages']),('batch',spec['batches']),('branch',spec['branches'])]:
+        if key not in covs:
+            continue
         for v in cats[1:]:columns.append((frame[key].values==v).astype(float));names.append(key+':'+str(v))
-    columns.append(standardized_time(frame,t,spec));names.append('context_time')
+    if 'context_time' in covs:
+        columns.append(standardized_time(frame,t,spec));names.append('context_time')
     matrix=np.column_stack(columns)
     if fitting:
-        keep=[];rank=0
-        for j in range(matrix.shape[1]):
+        keep=[0];rank=int(good.any())
+        for j in range(1,matrix.shape[1]):
             new_rank=np.linalg.matrix_rank(matrix[good][:,keep+[j]],tol=1e-8)
             if new_rank>rank:keep.append(j);rank=new_rank
         spec['kept_columns']=keep;spec['column_names']=[names[j] for j in keep]
@@ -108,7 +124,8 @@ def _stable_projection(base, target, ridge=1e-2):
 
 def fit_design(X,frame,t,factor_indices,pair_indices,c,composition_features=(),observed_target=None):
     good=np.ones(len(frame),bool) if observed_target is None else np.asarray(observed_target,bool)
-    B,state=state_basis(frame,t,observed=good);parts=[B];penalties=[np.r_[0,np.repeat(c['model']['state_ridge'],B.shape[1]-1)]]
+    B,state=state_basis(frame,t,observed=good,covariates=nuisance_covariates(c))
+    parts=[B];penalties=[np.r_[0,np.repeat(c['model']['state_ridge'],B.shape[1]-1)]]
     spec={'state':state,'factors':[],'interactions':[],'state_width':B.shape[1],'state_dependent':c['model'].get('state_dependent',False)}
     z=standardized_time(frame,t,state)
     offset=B.shape[1]
@@ -236,7 +253,7 @@ def fit_count_design(D,C,pen,c,offset=None):
 def fit_event(C,X,frame,t,indices,pairs,c,composition_features=()):
     good=observed_rows(C,frame)
     if C.shape[1]>c['model'].get('max_event_branches',8):return {'status':'too_many_branches_unmodeled'}
-    minimum=c['priors']['min_event_cells']
+    minimum=max(1,c['priors']['min_event_cells'])
     if 'bin_id' in frame:
         minimum=max(1,min(binning_settings(c)['min_oob_bins'],int(frame.valid.sum())))
     if good.sum()<minimum:return {'status':'insufficient_event_counts'}
@@ -471,11 +488,11 @@ def _predict_hybrid(model,Xold,Xnew,frame,t,with_flags):
     return new,new-old,[sorted(f) for f in flags] if flags is not None else None
 
 
-def _group_design(X,frame,t,indices,spec=None):
+def _group_design(X,frame,t,indices,spec=None,covariates=ALL_STATE_COVARIATES):
     fitting=spec is None
     values=X[:,indices]
     if fitting:
-        B,state=state_basis(frame,t)
+        B,state=state_basis(frame,t,covariates=covariates)
         mean=values.mean(0)
         scale=np.maximum(values.std(0),1e-6)
         u=(values-mean)/scale
@@ -498,7 +515,7 @@ def _log_ratio(probability):
 
 
 def _fit_group_counts(C,X,frame,t,indices,c,baseline):
-    D,group=_group_design(X,frame,t,indices)
+    D,group=_group_design(X,frame,t,indices,covariates=nuisance_covariates(c))
     residual=D[:,-1:]
     if np.std(residual)<1e-6:
         return None,{'status':'constant_interaction'}
@@ -515,7 +532,9 @@ def _fit_group_counts(C,X,frame,t,indices,c,baseline):
 def refit_singles(singles,C,X,frame,times,c):
     fitted=[]
     for single in singles:
-        m=fit_event(C,X,frame,times,single['input_indices'],[],c,single['design'].get('compositions',[]))
+        design_spec=single['design']
+        fit_config=_config_with_state_covariates(c,design_spec['state'])
+        m=fit_event(C,X,frame,times,single['input_indices'],[],fit_config,design_spec.get('compositions',[]))
         if m['status']!='ok':
             return None
         fitted.append(dict(m,weight=single['weight']))
@@ -678,7 +697,7 @@ def cluster_singles(singles, X, frame, times, observed, c) -> tuple[list[dict], 
     else:
         F=X[obs][:,cols]
         if cfg['residualize_state']:
-            B,_=state_basis(frame,times,observed=obs)
+            B,_=state_basis(frame,times,observed=obs,covariates=ALL_STATE_COVARIATES)
             if n_observed-B.shape[1]>=3:
                 basis=B[obs]
                 proj=np.linalg.lstsq(basis,F,rcond=1e-8)[0]

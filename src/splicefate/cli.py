@@ -204,7 +204,8 @@ class IntervalStore:
 def bootstrap_intervals(c,data,frame,times,prior,X,models,targets,q,repeats,bin_plan=None):
     from .composition import build_composition_view
     from .model import (HYBRID,fit_event,logits,predict_change,assemble_hybrid,
-                        observed_rows,_fit_group_counts,refit_singles,single_sum_probability)
+                        observed_rows,_fit_group_counts,refit_singles,single_sum_probability,
+                        _config_with_state_covariates)
     from .network import prepare_bin_bootstrap,event_counts,compact_model
     from .simulation import propagate,resolve_targets
     from scipy.special import softmax
@@ -261,7 +262,8 @@ def bootstrap_intervals(c,data,frame,times,prior,X,models,targets,q,repeats,bin_
                             X_good,C_good,fr_good,t_good=Xt[good],Ct[good],ft.iloc[good],tt[good]
                             baseline=single_sum_probability(singles,X_good,fr_good,t_good,clusters=clusters)
                             for group in m['groups']:
-                                g,_=_fit_group_counts(C_good,X_good,fr_good,t_good,group['input_indices'],c,baseline)
+                                group_config=_config_with_state_covariates(c,group['state'])
+                                g,_=_fit_group_counts(C_good,X_good,fr_good,t_good,group['input_indices'],group_config,baseline)
                                 if g is None:break
                                 groups.append(g)
                             if len(groups)!=len(m['groups']):continue
@@ -269,7 +271,10 @@ def bootstrap_intervals(c,data,frame,times,prior,X,models,targets,q,repeats,bin_
                         bm=assemble_hybrid(compact,groups,[],X_eval,frame,times,observed,c,
                                            clusters=clusters,cluster_meta=cluster_meta)
                     else:
-                        bm=fit_event(Ct,Xt,ft,tt,m['input_indices'],[tuple(p) for p in m['pairs']],c,m['design'].get('compositions',[]))
+                        design_spec=m['design']
+                        fit_config=_config_with_state_covariates(c,design_spec.get('state',{}))
+                        bm=fit_event(Ct,Xt,ft,tt,m['input_indices'],[tuple(p) for p in m['pairs']],
+                                     fit_config,design_spec.get('compositions',[]))
                         if bm['status']!='ok':continue
                         bm['WT_prediction']=softmax(logits(bm,X_eval,frame,times),axis=1)
                     bm.update({k:m[k] for k in ['event_id','event_index','gene_id','gene_name','branch_count']})

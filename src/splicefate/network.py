@@ -424,17 +424,18 @@ def event_relations(e,data,frame,times,prior,X,c,fit_single,predict_logits,bin_p
     event=data['events'][e];C=event_counts(data,e)
     cfg=selection_settings(c)
     all_wt=cfg['screening_mode']=='all_wt_penalized'
-    if bin_plan is None:
-        counts=C
-        if not all_wt:
-            seed=(cfg['bootstrap_seed']+int.from_bytes(hashlib.sha256(event['event'].encode()).digest()[:4],'little'))%(2**32)
-            samples=bootstrap_samples(frame,observed_rows(counts,frame),cfg['bootstrap_repeats'],seed)
-    else:
+    counts=C
+    if bin_plan is not None:
         counts=bin_plan.K_eff@C
         frame,times=bin_plan.bin_frame,bin_plan.centers
-        if not all_wt:
-            draws=binned_event_draws(bin_views,C)
     observed=observed_rows(counts,frame)
+    samples=()
+    if not all_wt:
+        if bin_plan is not None:
+            draws=binned_event_draws(bin_views,C)
+        elif observed.any():
+            seed=(cfg['bootstrap_seed']+int.from_bytes(hashlib.sha256(event['event'].encode()).digest()[:4],'little'))%(2**32)
+            samples=bootstrap_samples(frame,observed,cfg['bootstrap_repeats'],seed)
     pairs=adjacent_pairs(frame,times);reference=X.copy();cache={};records=[]
     findex={f:j for j,f in enumerate(prior['factor_ids'])}
     for candidate in sorted(prior['events'][str(e)],key=lambda r:r['factor_id']):
