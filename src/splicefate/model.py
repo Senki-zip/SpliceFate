@@ -10,7 +10,7 @@ from scipy.special import softmax,gammaln,digamma
 from scipy.spatial.distance import cdist,pdist,squareform
 from sklearn.neighbors import NearestNeighbors
 from .composition import settings as composition_settings
-from .binning import CellSupport, settings as binning_settings
+from .binning import CellSupport, PARTITION, settings as binning_settings
 
 
 HYBRID = 'single_sum_hybrid'
@@ -20,6 +20,20 @@ DEFAULT_NUISANCE_COVARIATES = ()
 GROUP_DEFAULTS = dict(min_group_rows=12, min_group_cell_ess=30., min_group_effective_rows=12.,
                       max_geometry_condition=10000., min_group_oob_gain=.005,
                       min_group_positive_gain_fraction=.6, min_group_penalized_gain=.05)
+DECONFOUNDING_DEFAULTS = dict(
+    enabled=True,
+    top_cluster_conditioning=True,
+    max_condition_number=15.0,
+    min_marginal_slope=1e-6,
+    within_partition_guard=True,
+    min_within_partition_corr=0.1,
+    within_partition_conflict_scale=0.25,
+    min_partition_rows=6,
+    temporal_lag_audit=True,
+    temporal_max_lag=5,
+    temporal_reverse_penalty=0.0,
+    temporal_margin=0.05,
+)
 CLUSTER_DEFAULTS = dict(
     enabled=True,
     correlation_threshold=0.6,
@@ -27,6 +41,8 @@ CLUSTER_DEFAULTS = dict(
     residualize_state=True,
     use_absolute_correlation=True,
     within_cluster_aggregation='complex_envelope',
+    weighting_mode='redundancy_discount',
+    deconfounding=dict(DECONFOUNDING_DEFAULTS),
 )
 
 
@@ -52,7 +68,9 @@ def group_settings(c):
 
 
 def cluster_settings(c):
-    return {**CLUSTER_DEFAULTS, **c['model'].get('factor_clustering', {})}
+    configured = c['model'].get('factor_clustering', {})
+    deconf = {**DECONFOUNDING_DEFAULTS, **(configured.get('deconfounding') or {})}
+    return {**CLUSTER_DEFAULTS, **configured, 'deconfounding': deconf}
 
 
 def _spline_basis(x,knots,degree=3):
@@ -448,14 +466,14 @@ def _predict_hybrid(model,Xold,Xnew,frame,t,with_flags):
                     changed_members.append((weight,moving,delta))
             if not changed_members:
                 continue
-            module_weight=cluster['module_weight']
+            perturbation_weight=cluster.get('perturbation_weight',cluster['module_weight'])
             if agg=='complex_envelope' and len(changed_members)==1:
                 weight,moving,delta=changed_members[0]
                 if weight>0:
                     centered=delta-delta.mean(axis=1,keepdims=True)
                     active=np.linalg.norm(centered,axis=1)>0
                     if active.any():
-                        effect[moving[active]]+=module_weight*delta[active]
+                        effect[moving[active]]+=perturbation_weight*delta[active]
                 continue
             # Each member's delta is zero outside its responsive rows.
             cluster_delta=np.zeros_like(effect)
@@ -470,7 +488,7 @@ def _predict_hybrid(model,Xold,Xnew,frame,t,with_flags):
                     cluster_delta[moving]+=row_weight*delta
                     den[moving]+=row_weight
                 np.divide(cluster_delta,den,out=cluster_delta,where=den>0)
-            effect+=module_weight*cluster_delta
+            effect+=perturbation_weight*cluster_delta
     for group in model['groups']:
         indices=group['input_indices']
         changed=np.any(Xold[:,indices]!=Xnew[:,indices],axis=1)
@@ -675,7 +693,202 @@ def fit_supported_groups(X,C,frame,times,pairs,c,*,singles,bin_plan=None,C_cell_
     return groups,audit
 
 
-def cluster_singles(singles, X, frame, times, observed, c) -> tuple[list[dict], dict]:
+def _weighted_corr(a, b, w):
+    valid = (w > 0) & np.isfinite(w) & np.isfinite(a) & np.isfinite(b)
+    if valid.sum() < 3:
+        return None
+    a, b, w = a[valid], b[valid], w[valid]
+    w = w / w.max()
+    w /= w.sum()
+    a, b = a - np.dot(w, a), b - np.dot(w, b)
+    std_a = np.sqrt(np.dot(w, a**2))
+    std_b = np.sqrt(np.dot(w, b**2))
+    if not (np.isfinite(std_a) and np.isfinite(std_b) and min(std_a, std_b) > 1e-10):
+        return None
+    corr = np.dot(w, (a / std_a) * (b / std_b))
+    return float(np.clip(corr, -1.0, 1.0)) if np.isfinite(corr) else None
+
+
+def _residual_corr(xr, yr):
+    """Correlate residuals in the weighted regression space."""
+    x_norm, y_norm = np.linalg.norm(xr), np.linalg.norm(yr)
+    if not (np.isfinite(x_norm) and np.isfinite(y_norm) and min(x_norm, y_norm) > 1e-10):
+        return None
+    corr = np.dot(xr, yr) / (x_norm * y_norm)
+    return float(np.clip(corr, -1.0, 1.0)) if np.isfinite(corr) else None
+
+
+def _conditional_retention(xr, top_unit, yr, yr_norm, cfg):
+    norm = np.linalg.norm(xr)
+    if not np.isfinite(norm) or norm <= 1e-10:
+        return None, None, False
+    unit = xr / norm
+    marginal = float(np.dot(unit, yr))
+    if marginal == 0.0 or abs(marginal) < cfg['min_marginal_slope'] * yr_norm:
+        return None, None, False
+    design = np.column_stack([unit, top_unit])
+    condition = float(np.linalg.cond(design))
+    if not np.isfinite(condition):
+        return None, None, False
+    if condition > cfg['max_condition_number']:
+        return None, condition, False
+    conditional = float(np.linalg.lstsq(design, yr, rcond=None)[0][0])
+    if not np.isfinite(conditional):
+        return None, condition, False
+    sign_flip = bool(np.sign(conditional) != np.sign(marginal) and abs(conditional) > 1e-12)
+    return float(np.clip(conditional / marginal, 0.0, 1.0)), condition, sign_flip
+
+
+def _temporal_correlations(x, y, N, partitions, max_lag):
+    back_maxima, reverse_maxima, masses = [], [], []
+    for ix, ordered_t, valid, mass in partitions:
+        ordered_x = x[ix]
+        back, reverse = [], []
+        for lag in range(1, min(max_lag, len(ix) - 1) + 1):
+            strict_time = ordered_t[lag:] > ordered_t[:-lag]
+            back_mask = strict_time & valid[lag:] & np.isfinite(ordered_x[:-lag])
+            reverse_mask = strict_time & valid[:-lag] & np.isfinite(ordered_x[lag:])
+            if back_mask.sum() < 5 or reverse_mask.sum() < 5:
+                continue
+            later = ix[lag:][back_mask]
+            earlier = ix[:-lag][reverse_mask]
+            r_back = _weighted_corr(ordered_x[:-lag][back_mask], y[later], N[later])
+            r_reverse = _weighted_corr(ordered_x[lag:][reverse_mask], y[earlier], N[earlier])
+            if r_back is not None and r_reverse is not None:
+                back.append(abs(r_back))
+                reverse.append(abs(r_reverse))
+        if back:
+            back_maxima.append(max(back))
+            reverse_maxima.append(max(reverse))
+            masses.append(mass)
+    if not masses:
+        return None, None
+    return float(np.average(back_maxima, weights=masses)), float(np.average(reverse_maxima, weights=masses))
+
+
+def _refine_perturbation_weights(X, frame, times, obs, c, counts, rep_cols, top_id, weights, cfg):
+    """Refine the perturbation weights from WT counts and collect per-cluster audits."""
+    try:
+        counts = np.asarray(counts, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if counts.ndim != 2 or counts.shape[0] != len(frame) or counts.shape[1] < 2:
+        return None
+    N = counts.sum(axis=1)
+    obs_m = obs & (N > 0)
+    N_obs = N[obs_m]
+    if len(N_obs) < 4:
+        return None
+    observed_counts = counts[obs_m]
+    mass = N_obs.sum()
+    if not np.isfinite(mass) or not np.isfinite(observed_counts).all():
+        return None
+    pooled = (observed_counts.sum(axis=0) + 0.5) / (observed_counts.sum() + 0.5 * counts.shape[1])
+    proportions = (observed_counts + 2.0 * pooled) / (N_obs[:, None] + 2.0)
+    w_obs = N_obs / mass
+    mean = w_obs @ proportions
+    variances = w_obs @ (proportions - mean)**2
+    k_star = int(np.argmax(variances))
+    if not np.isfinite(variances[k_star]) or variances[k_star] <= 1e-12:
+        return None
+    y = np.zeros(len(frame))
+    y[obs_m] = proportions[:, k_star]
+
+    partitions, temporal_partitions = [], []
+    missing_keys = [key for key in PARTITION if key not in frame]
+    if not missing_keys and (cfg['within_partition_guard'] or cfg['temporal_lag_audit']):
+        times = np.asarray(times, dtype=float)
+        for ix in frame.groupby(PARTITION, sort=False, observed=True).indices.values():
+            valid_ix = ix[obs_m[ix]]
+            if len(valid_ix) < cfg['min_partition_rows']:
+                continue
+            partitions.append((valid_ix, float(N[valid_ix].sum())))
+            if cfg['temporal_lag_audit']:
+                finite_ix = ix[np.isfinite(times[ix])]
+                if len(finite_ix) <= 1 or obs_m[finite_ix].sum() < cfg['min_partition_rows']:
+                    continue
+                ordered = finite_ix[np.lexsort((np.arange(len(finite_ix)), times[finite_ix]))]
+                valid = obs_m[ordered]
+                temporal_partitions.append((ordered, times[ordered], valid, float(N[ordered[valid]].sum())))
+
+    guard = cfg['within_partition_guard'] and len(partitions) >= 2
+    condition = cfg['top_cluster_conditioning'] and len(rep_cols) >= 2
+    residuals = [None] * len(rep_cols)
+    top_unit = None
+    covariates = nuisance_covariates(c)
+    if guard or condition:
+        basis_times = np.asarray(times, dtype=float)
+        finite_time = np.isfinite(basis_times)
+        if not finite_time[obs_m].all():
+            if 'context_time' in covariates:
+                guard = condition = False
+            else:
+                basis_times = np.where(finite_time, basis_times, 0.0)
+    if guard or condition:
+        basis_frame = frame.assign(**dict.fromkeys(missing_keys, '')) if missing_keys else frame
+        B_reg, _ = state_basis(basis_frame, basis_times, observed=obs_m, covariates=covariates)
+        condition = condition and len(N_obs) >= B_reg.shape[1] + 4
+        if guard or condition:
+            sqrt_w = np.sqrt(N_obs / N_obs.mean())
+            Bw = B_reg[obs_m] * sqrt_w[:, None]
+            if np.isfinite(Bw).all():
+                reps = X[obs_m][:, rep_cols]
+                finite_reps = np.flatnonzero(np.isfinite(reps).all(axis=0))
+                values = np.column_stack([y[obs_m], reps[:, finite_reps]]) * sqrt_w[:, None]
+                adjusted = values - Bw @ np.linalg.lstsq(Bw, values, rcond=1e-8)[0]
+                yr = adjusted[:, 0]
+                for idx, xr in zip(finite_reps, adjusted[:, 1:].T):
+                    residuals[idx] = xr
+                if condition and residuals[top_id] is not None:
+                    yr_norm, top_norm = np.linalg.norm(yr), np.linalg.norm(residuals[top_id])
+                    if np.isfinite(yr_norm) and np.isfinite(top_norm) and min(yr_norm, top_norm) > 1e-10:
+                        top_unit = residuals[top_id] / top_norm
+
+    audits = []
+    for idx, (col, xr) in enumerate(zip(rep_cols, residuals)):
+        rho, condition_number, sign_flip = None, None, False
+        if top_unit is not None:
+            if idx == top_id:
+                rho = 1.0
+            elif xr is not None:
+                rho, condition_number, sign_flip = _conditional_retention(xr, top_unit, yr, yr_norm, cfg)
+                if rho is not None:
+                    weights[idx] = min(weights[idx], rho)
+
+        within, global_corr, conflict = None, None, False
+        if guard:
+            if xr is not None:
+                global_corr = _residual_corr(xr, yr)
+            local_corrs, masses = [], []
+            for ix, partition_mass in partitions:
+                corr = _weighted_corr(X[ix, col], y[ix], N[ix])
+                if corr is not None:
+                    local_corrs.append(corr)
+                    masses.append(partition_mass)
+            if len(local_corrs) >= 2:
+                within = float(np.average(local_corrs, weights=masses))
+            if (global_corr is not None and within is not None and abs(global_corr) > 1e-8
+                    and abs(within) >= cfg['min_within_partition_corr']
+                    and within * global_corr < 0.0):
+                conflict = True
+                weights[idx] *= cfg['within_partition_conflict_scale']
+
+        back, reverse, asymmetry = None, None, None
+        if temporal_partitions:
+            back, reverse = _temporal_correlations(X[:, col], y, N, temporal_partitions, cfg['temporal_max_lag'])
+        if back is not None and reverse is not None:
+            asymmetry = back - reverse
+            if cfg['temporal_reverse_penalty'] > 0 and asymmetry < -cfg['temporal_margin']:
+                weights[idx] *= 1.0 - cfg['temporal_reverse_penalty']
+        audits.append(dict(top_cluster_retention_ratio=rho, top_cluster_condition_number=condition_number,
+                           top_cluster_sign_flip=sign_flip, within_partition_corr=within,
+                           global_weighted_corr=global_corr, within_partition_sign_conflict=conflict,
+                           temporal_back_corr=back, temporal_rev_corr=reverse, temporal_asymmetry=asymmetry))
+    np.clip(weights, 0.0, 1.0, out=weights)
+    return audits
+
+
+def cluster_singles(singles, X, frame, times, observed, c, counts=None) -> tuple[list[dict], dict]:
     cfg=cluster_settings(c)
     n=len(singles)
     meta=dict(cfg,cluster_count=n,single_count=n,residualized_applied=False)
@@ -690,6 +903,18 @@ def cluster_singles(singles, X, frame, times, observed, c) -> tuple[list[dict], 
     obs=np.asarray(observed,bool)
     n_observed=int(obs.sum())
     threshold=cfg['correlation_threshold']
+    basis_times=times
+    clustering_covariates=ALL_STATE_COVARIATES
+    regression_covariates=nuisance_covariates(c)
+    if (n>1 and n_observed>=3 and threshold>0.0
+            and (cfg['residualize_state'] or cfg['weighting_mode']=='redundancy_discount')):
+        basis_times=np.asarray(times,dtype=float)
+        finite_time=np.isfinite(basis_times)
+        if not finite_time[obs].all():
+            # M1 can still residualize against the available categorical covariates.
+            clustering_covariates=tuple(key for key in clustering_covariates if key!='context_time')
+            regression_covariates=tuple(key for key in regression_covariates if key!='context_time')
+            basis_times=np.where(finite_time,basis_times,0.0)
     if n==1 or n_observed<3:
         members=[[i] for i in range(n)]
     elif threshold<=0.0:
@@ -697,7 +922,7 @@ def cluster_singles(singles, X, frame, times, observed, c) -> tuple[list[dict], 
     else:
         F=X[obs][:,cols]
         if cfg['residualize_state']:
-            B,_=state_basis(frame,times,observed=obs,covariates=ALL_STATE_COVARIATES)
+            B,_=state_basis(frame,basis_times,observed=obs,covariates=clustering_covariates)
             if n_observed-B.shape[1]>=3:
                 basis=B[obs]
                 proj=np.linalg.lstsq(basis,F,rcond=1e-8)[0]
@@ -724,15 +949,46 @@ def cluster_singles(singles, X, frame, times, observed, c) -> tuple[list[dict], 
         members=list(by_label.values())
 
     module_scores=np.array([scores[group].max() for group in members])
+    rep_cols=[cols[group[int(np.argmax(scores[group]))]] for group in members]
     total=module_scores.sum()
     module_weights=module_scores/total if total>0 else np.full(len(members),1.0/len(members))
+    perturbation_weights=module_weights.copy()
+    if len(members)==1:
+        perturbation_weights[0]=1.0
+    elif cfg['weighting_mode']=='redundancy_discount' and n_observed>=3:
+        # Use the regression nuisance basis and the highest-scoring member of each module.
+        B_reg,_=state_basis(frame,basis_times,observed=obs,covariates=regression_covariates)
+        if n_observed-B_reg.shape[1]>=2:
+            basis=B_reg[obs]
+            reps=X[obs][:,rep_cols]
+            reps=reps-basis@np.linalg.lstsq(basis,reps,rcond=1e-8)[0]
+            R=np.eye(len(members))
+            varying=np.flatnonzero(reps.std(axis=0)>1e-10)
+            if len(varying)>1:
+                R[np.ix_(varying,varying)]=np.nan_to_num(
+                    np.corrcoef(reps[:,varying],rowvar=False),nan=0.0,posinf=0.0,neginf=0.0)
+            R=0.5*(R+R.T)
+            np.fill_diagonal(R,1.0)
+            np.clip(R,-1.0,1.0,out=R)
+            R2=R**2
+            denom=R2@module_scores
+            discounted=np.divide(module_scores,denom,out=module_weights.copy(),where=denom>0)
+            perturbation_weights[varying]=np.clip(discounted[varying],0.0,1.0)
+    deconf=cfg['deconfounding']
+    audits=None
+    if deconf['enabled'] and counts is not None and n_observed>=4:
+        audits=_refine_perturbation_weights(X,frame,times,obs,c,counts,rep_cols,int(np.argmax(module_scores)),
+                                           perturbation_weights,deconf)
     clusters=[]
     for cluster_id,(group,module_weight) in enumerate(zip(members,module_weights)):
         within=scores[group]
         total=within.sum()
         within_weights=within/total if total>0 else np.full(len(group),1.0/len(group))
         clusters.append(dict(cluster_id=cluster_id,member_indices=group,factor_indices=[cols[i] for i in group],
-                             module_weight=float(module_weight),within_weights=within_weights.tolist()))
+                             module_weight=float(module_weight),within_weights=within_weights.tolist(),
+                             perturbation_weight=float(perturbation_weights[cluster_id])))
+        if audits is not None:
+            clusters[-1]['deconfounding']=audits[cluster_id]
     meta['cluster_count']=len(clusters)
     return clusters,meta
 
@@ -753,9 +1009,9 @@ def single_sum_probability(singles,X,frame,times,clusters=None):
     return p/p.sum(1,keepdims=True)
 
 
-def assemble_hybrid(singles,groups,group_diagnostics,X,frame,times,observed,c,*,clusters=None,cluster_meta=None):
+def assemble_hybrid(singles,groups,group_diagnostics,X,frame,times,observed,c,*,clusters=None,cluster_meta=None,counts=None):
     if clusters is None:
-        clusters,cluster_meta=cluster_singles(singles,X,frame,times,observed,c)
+        clusters,cluster_meta=cluster_singles(singles,X,frame,times,observed,c,counts=counts)
     wt=single_sum_probability(singles,X,frame,times,clusters=clusters)
     return dict(status='ok',model_kind=HYBRID,singles=singles,groups=groups,group_diagnostics=group_diagnostics,
                 factor_clusters=clusters,factor_clustering=cluster_meta,
@@ -809,7 +1065,7 @@ def fit_models(data,frame,times,prior,X,c,event_limit=None,network_path=None,mod
             elif hybrid:
                 singles=[dict(json.loads(row[-1]),weight=row[3]) for row in rows]
                 observed=observed_rows(C,frame)
-                clusters,cluster_meta=cluster_singles(singles,X,frame,times,observed,c)
+                clusters,cluster_meta=cluster_singles(singles,X,frame,times,observed,c,counts=C)
                 draws=binned_event_draws(views,C_cell) if views is not None and ipairs else ()
                 groups,diagnostics=fit_supported_groups(X,C,frame,times,ipairs,c,
                     singles=singles,bin_plan=bin_plan,C_cell_N=C_cell_N,draws=draws,

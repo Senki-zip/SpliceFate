@@ -14,7 +14,7 @@ import duckdb
 import numpy as np
 from scipy.special import softmax, gammaln
 
-from .binning import cell_bootstrap_bin_views, settings as binning_settings
+from .binning import CellSupport, cell_bootstrap_bin_views, settings as binning_settings
 from .composition import build_composition_view, pooled_composition
 
 
@@ -24,6 +24,14 @@ SCORE = 'mean_adjacent_WT_factor_response_total_variation'
 OOB_SCOPE = 'cell_disjoint_OOB_conditioned_on_frozen_prepare_features'
 ALL_WT_EVIDENCE = 'all_WT_penalized_no_bootstrap'
 ALL_WT_OOB_SCOPE = 'not_applicable_all_wt_screening'
+SPARSE_SCALING_DEFAULTS = dict(
+    enabled=True,
+    reference_active_fraction=0.25,
+    exponent=0.5,
+    min_scale=0.35,
+    dof_floor_coef=0.5,
+    scale_selection_score=True,
+)
 
 
 class BinBootstrapDraw(NamedTuple):
@@ -39,6 +47,7 @@ class BinBootstrapDraw(NamedTuple):
 
 def selection_settings(c):
     configured = c['model'].get('network_selection', {})
+    sparse_cfg = {**SPARSE_SCALING_DEFAULTS, **(configured.get('sparse_scaling') or {})}
     return {'method':POLICY, 'screening_mode':'all_wt_penalized',
             'min_partial_r2':.05, 'min_penalized_fit_gain':0.,
             'min_response_score':0., 'min_oob_fit_gain':0.,
@@ -46,7 +55,25 @@ def selection_settings(c):
             'bootstrap_repeats':10 if configured.get('screening_mode')=='cell_oob' else 0,
             'bootstrap_seed':42,
             'weights':{'fit_gain':.45, 'stability':.45, 'response':.10},
-            **configured}
+            **configured, 'sparse_scaling':sparse_cfg}
+
+
+def effective_min_partial_r2(base_threshold, active_fraction, effective_rows, sparse_cfg):
+    base = float(base_threshold)
+    if base <= 0 or not sparse_cfg.get('enabled', True):
+        return base
+    if (active_fraction is None or effective_rows is None
+            or not np.isfinite(active_fraction) or not np.isfinite(effective_rows)):
+        return base
+    f = float(np.clip(active_fraction, 0.0, 1.0))
+    n_eff = max(float(effective_rows), 1.0)
+    f_ref = float(sparse_cfg['reference_active_fraction'])
+    gamma = float(sparse_cfg['exponent'])
+    min_scale = float(sparse_cfg['min_scale'])
+    dof_coef = float(sparse_cfg['dof_floor_coef'])
+    scale = 1.0 if gamma == 0.0 or f >= f_ref else max((f / f_ref) ** gamma, min_scale)
+    floor = min(base, max(base * min_scale, dof_coef / n_eff))
+    return float(min(base, max(floor, base * scale)))
 
 
 def count_log_likelihood(counts, probabilities, concentration):
@@ -188,35 +215,79 @@ def relation_quality(model,counts,X,frame,times,c,samples,baseline_cache=None):
 
 def rank_relations(db,c):
     """Normalize screening scores within each event and assign network weights."""
-    db.execute('UPDATE single_relations SET selection_rank=NULL,selected=false,WT_weight=0,selection_score=NULL,normalized_fit_gain=NULL,normalized_response=NULL')
+    reset = '''UPDATE single_relations SET selection_rank=NULL,selected=false,WT_weight=0,
+               selection_score=NULL,normalized_fit_gain=NULL,normalized_response=NULL'''
     cfg = selection_settings(c); weights = cfg['weights']
     all_wt = cfg['screening_mode']=='all_wt_penalized'
     if all_wt:
+        cols = {r[0] for r in db.execute('DESCRIBE single_relations').fetchall()}
         weight_scale = max(weights['fit_gain'],weights['response'])
         w_fit = weights['fit_gain']/weight_scale
         w_response = weights['response']/weight_scale
-        db.execute('''WITH normalized AS (
-            SELECT event_index,factor_id,
-                coalesce(partial_r2/nullif(max(partial_r2) OVER by_event,0),0) AS fit_gain,
-                response_score/max(response_score) OVER by_event AS response
-            FROM single_relations
+        sparse_cfg = cfg['sparse_scaling']
+        base = cfg['min_partial_r2']
+        scale_threshold = base>0 and sparse_cfg['enabled']
+        has_inputs = {'factor_active_fraction','effective_rows'} <= cols
+        has_threshold = 'effective_min_partial_r2' in cols
+        base_query = 'SELECT CAST(? AS DOUBLE) AS base'
+        settings_query, settings_args = base_query, [base]
+        threshold = 'base'
+        stored_threshold = '''CASE WHEN isfinite(effective_min_partial_r2)
+                                  THEN effective_min_partial_r2 ELSE base END'''
+        if scale_threshold and has_inputs:
+            settings_query += ', ?::DOUBLE AS f_ref, ?::DOUBLE AS gamma, ?::DOUBLE AS min_scale, ?::DOUBLE AS dof_coef'
+            settings_args += [sparse_cfg[key] for key in ('reference_active_fraction','exponent','min_scale','dof_floor_coef')]
+            threshold = '''CASE WHEN isfinite(factor_active_fraction) AND isfinite(effective_rows) THEN
+                least(base,greatest(base*min_scale,dof_coef/greatest(effective_rows,1.0),
+                    base*CASE WHEN gamma=0 OR factor_active_fraction>=f_ref THEN 1.0
+                        ELSE greatest(power(greatest(factor_active_fraction,0.0)/f_ref,gamma),min_scale) END))
+                ELSE base END'''
+        elif scale_threshold and has_threshold:
+            threshold = stored_threshold
+        if has_inputs and has_threshold:
+            db.execute(f'''{reset}, effective_min_partial_r2={threshold}
+                FROM ({settings_query}) AS settings''', settings_args)
+            threshold = stored_threshold if scale_threshold else 'base'
+            settings_query, settings_args = base_query, [base]
+        else:
+            db.execute(reset)
+        fit_metric = 'partial_r2'
+        if scale_threshold and sparse_cfg['scale_selection_score']:
+            # A common base factor cancels within each event, so score using a bounded relative divisor.
+            fit_metric = '''partial_r2 / CASE WHEN eff_thresh>0 AND base>0 AND isfinite(eff_thresh/base)
+                THEN greatest(eff_thresh/base,1e-12) ELSE 1.0 END'''
+        db.execute(f'''WITH settings AS ({settings_query}), candidates AS (
+            SELECT event_index,factor_id,partial_r2,response_score,base,{threshold} AS eff_thresh
+            FROM single_relations CROSS JOIN settings
             WHERE status='ok' AND quality_status='ok'
-                AND partial_r2>=? AND penalized_fit_gain>? AND response_score>?
+                AND isfinite(partial_r2) AND isfinite(penalized_fit_gain) AND isfinite(response_score)
+                AND penalized_fit_gain>? AND response_score>?
+            ), eligible AS (
+            SELECT event_index,factor_id,response_score,{fit_metric} AS fit_metric
+            FROM candidates WHERE partial_r2>=eff_thresh
+            ), normalized AS (
+            SELECT event_index,factor_id,
+                coalesce(fit_metric/nullif(max(fit_metric) OVER by_event,0),0) AS fit_gain,
+                response_score/max(response_score) OVER by_event AS response
+            FROM eligible
             WINDOW by_event AS (PARTITION BY event_index)
             )
             UPDATE single_relations AS edge SET normalized_fit_gain=normalized.fit_gain,
                 normalized_response=normalized.response,
                 selection_score=(?*normalized.fit_gain+?*normalized.response)/?
             FROM normalized WHERE edge.event_index=normalized.event_index AND edge.factor_id=normalized.factor_id''',
-            [cfg['min_partial_r2'],cfg['min_penalized_fit_gain'],cfg['min_response_score'],
+            [*settings_args,cfg['min_penalized_fit_gain'],cfg['min_response_score'],
              w_fit,w_response,w_fit+w_response])
     else:
+        db.execute(reset)
         db.execute('''WITH normalized AS (
             SELECT event_index,factor_id,stability,
                 oob_fit_gain/max(oob_fit_gain) OVER by_event AS fit_gain,
                 response_score/max(response_score) OVER by_event AS response
             FROM single_relations
             WHERE status='ok' AND quality_status='ok'
+                AND isfinite(oob_fit_gain) AND isfinite(response_score)
+                AND isfinite(stability) AND isfinite(oob_positive_gain_fraction)
                 AND oob_fit_gain>? AND response_score>? AND stability>=? AND oob_positive_gain_fraction>=?
             WINDOW by_event AS (PARTITION BY event_index)
             )
@@ -418,7 +489,8 @@ def _event_worker(e):
     return event_relations(e,**_WORKER,fit_single=fit_event,predict_logits=logits)
 
 
-def event_relations(e,data,frame,times,prior,X,c,fit_single,predict_logits,bin_plan=None,bin_views=None):
+def event_relations(e,data,frame,times,prior,X,c,fit_single,predict_logits,bin_plan=None,bin_views=None,
+                    X_cell_factors=None):
     from .model import observed_rows
 
     event=data['events'][e];C=event_counts(data,e)
@@ -429,6 +501,17 @@ def event_relations(e,data,frame,times,prior,X,c,fit_single,predict_logits,bin_p
         counts=bin_plan.K_eff@C
         frame,times=bin_plan.bin_frame,bin_plan.centers
     observed=observed_rows(counts,frame)
+    cell_obs=C.sum(1)>0
+    n_obs_cells=int(cell_obs.sum())
+    if bin_plan is None:
+        n_eff=float(n_obs_cells)
+        X_cell=X
+    else:
+        n_eff=0.0
+        if observed.any() and n_obs_cells>0:
+            support=CellSupport.from_rows(bin_plan.W_agg[observed])
+            n_eff=min(float(n_obs_cells),support.kernel_effective_rows)
+        X_cell=X_cell_factors if X_cell_factors is not None else data.get('X_cell_factors')
     samples=()
     if not all_wt:
         if bin_plan is not None:
@@ -440,8 +523,10 @@ def event_relations(e,data,frame,times,prior,X,c,fit_single,predict_logits,bin_p
     findex={f:j for j,f in enumerate(prior['factor_ids'])}
     for candidate in sorted(prior['events'][str(e)],key=lambda r:r['factor_id']):
         fid=candidate['factor_id'];j=findex[fid]
+        active_frac=float(np.mean(X_cell[cell_obs,j]>0)) if X_cell is not None and n_obs_cells>0 else None
+        eff_min_r2=effective_min_partial_r2(cfg['min_partial_r2'],active_frac,n_eff,cfg['sparse_scaling'])
         composition=[f for f in prior.get('composition_features',[]) if f['factor_index']==j and f['gene_id']!=event['gene']]
-        if bin_plan is not None and np.count_nonzero(C.sum(1))<c['priors']['min_event_cells']:
+        if bin_plan is not None and n_obs_cells<c['priors']['min_event_cells']:
             model={'status':'insufficient_event_counts'}
         else:
             model=fit_single(counts,X,frame,times,[j],[],c,composition)
@@ -459,6 +544,7 @@ def event_relations(e,data,frame,times,prior,X,c,fit_single,predict_logits,bin_p
             quality=relation_quality(model,counts,X,frame,times,c,samples,cache)
         else:
             quality=relation_quality_binned(model,counts,X,frame,times,c,draws,composition,cache)
+        quality.update(factor_active_fraction=active_frac,effective_rows=n_eff,effective_min_partial_r2=eff_min_r2)
         from .storage import compact_candidate
         compact=compact_candidate(candidate)
         compact.setdefault('anchor_count',len(candidate.get('anchors',[])))
@@ -467,14 +553,23 @@ def event_relations(e,data,frame,times,prior,X,c,fit_single,predict_logits,bin_p
             json.dumps(compact,allow_nan=False),json.dumps(compact_model(model,observed),allow_nan=False),
             *[quality.get(key) for key in ['quality_status','fit_gain','partial_r2','penalized_fit_gain',
                 'oob_fit_gain','oob_positive_gain_fraction','stability',
-                'bootstrap_successes','bootstrap_positive_gain_fraction','bootstrap_effect_agreement','bootstrap_gain_mean']],
+                'bootstrap_successes','bootstrap_positive_gain_fraction','bootstrap_effect_agreement','bootstrap_gain_mean',
+                'factor_active_fraction','effective_rows','effective_min_partial_r2']],
             json.dumps(quality,allow_nan=False)))
     return e,records
 
 
 def network_fingerprint(data,frame,times,prior,X,c,event_ids,bin_arrays=(),*,bin_frame=None):
     from .io import digest
+    from .model import cluster_settings, nuisance_covariates
     config={k:v for k,v in c.items() if k not in ('runtime','execution','_config_path','_runtime_threads')}
+    if isinstance(config.get('model'),dict):
+        model_cfg=config['model'].copy()
+        model_config={'model':model_cfg}
+        model_cfg['network_selection']=selection_settings(model_config)
+        model_cfg['factor_clustering']=cluster_settings(model_config)
+        model_cfg['nuisance_covariates']=list(nuisance_covariates(model_config))
+        config['model']=model_cfg
     sources={p.name:digest(p) for p in Path(__file__).parent.glob('*.py')}
     h=hashlib.sha256()
     if bin_frame is not None:
@@ -507,12 +602,12 @@ def learn_network(data,frame,times,prior,X,c,fit_single,predict_logits,path=None
             bin_plan=None
         if bin_plan is not None:
             bin_frame=bin_plan.bin_frame
-            bin_arrays=(bin_plan.K_raw,bin_plan.K_eff,bin_plan.M_cell,bin_plan.valid,bin_plan.centers)
-            if not all_wt:
-                if X_cell_factors is None:
-                    X_cell_factors=data.get('X_cell_factors')
-                if X_cell_factors is None:
-                    raise ValueError('Cell factor inputs are required with a frozen bin plan')
+            bin_arrays=(bin_plan.K_raw,bin_plan.W_agg,bin_plan.K_eff,bin_plan.M_cell,bin_plan.valid,bin_plan.centers)
+            if X_cell_factors is None:
+                X_cell_factors=data.get('X_cell_factors')
+            if not all_wt and X_cell_factors is None:
+                raise ValueError('Cell factor inputs are required with a frozen bin plan')
+            if X_cell_factors is not None:
                 bin_arrays=(*bin_arrays,X_cell_factors)
         fingerprint=network_fingerprint(data,frame,times,prior,X,c,event_ids,bin_arrays,bin_frame=bin_frame)
         tables={r[0] for r in db.execute('SHOW TABLES').fetchall()}
@@ -527,6 +622,7 @@ def learn_network(data,frame,times,prior,X,c,fit_single,predict_logits,path=None
                 partial_r2 DOUBLE,penalized_fit_gain DOUBLE,oob_fit_gain DOUBLE,
                 oob_positive_gain_fraction DOUBLE,stability DOUBLE,bootstrap_successes INTEGER,
                 bootstrap_positive_gain_fraction DOUBLE,bootstrap_effect_agreement DOUBLE,bootstrap_gain_mean DOUBLE,
+                factor_active_fraction DOUBLE,effective_rows DOUBLE,effective_min_partial_r2 DOUBLE,
                 quality_json VARCHAR,normalized_fit_gain DOUBLE,normalized_response DOUBLE,selection_score DOUBLE,
                 selection_rank INTEGER,selected BOOLEAN DEFAULT false,WT_weight DOUBLE DEFAULT 0,
                 PRIMARY KEY(event_index,factor_id))""")
@@ -545,7 +641,8 @@ def learn_network(data,frame,times,prior,X,c,fit_single,predict_logits,path=None
         bin_views=None
         if bin_plan is not None and not all_wt and (pending or return_bin_views):
             bin_views=prepare_bin_bootstrap(bin_plan,frame,prior,data,X_cell_factors,c)
-        payload=dict(data=data,frame=frame,times=times,prior=prior,X=X,c=c,bin_plan=bin_plan,bin_views=bin_views)
+        payload=dict(data=data,frame=frame,times=times,prior=prior,X=X,c=c,bin_plan=bin_plan,bin_views=bin_views,
+                     X_cell_factors=X_cell_factors)
         workers=c.get('_runtime_threads',1)
         executor=None
         if workers>1 and pending:
@@ -577,7 +674,8 @@ def learn_network(data,frame,times,prior,X,c,fit_single,predict_logits,path=None
                         columns=['event_index','event_id','gene_id','factor_id','gene_symbol','status','response_score','supported_adjacent_pairs',
                             'candidate_json','model_json','quality_status','fit_gain','partial_r2','penalized_fit_gain',
                             'oob_fit_gain','oob_positive_gain_fraction','stability',
-                            'bootstrap_successes','bootstrap_positive_gain_fraction','bootstrap_effect_agreement','bootstrap_gain_mean','quality_json']
+                            'bootstrap_successes','bootstrap_positive_gain_fraction','bootstrap_effect_agreement','bootstrap_gain_mean',
+                            'factor_active_fraction','effective_rows','effective_min_partial_r2','quality_json']
                         batch=pd.DataFrame(records,columns=columns);db.register('event_batch',batch)
                         db.execute('INSERT INTO single_relations ('+','.join(columns)+') SELECT * FROM event_batch');db.unregister('event_batch')
                     db.execute('INSERT INTO completed_events VALUES (?,?,?)',[e,datetime.now(timezone.utc).isoformat(),len(records)])

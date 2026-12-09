@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections.abc import Mapping
 import hashlib
 import importlib.metadata
 import json
@@ -71,7 +72,8 @@ def validate_config(c):
             or c['model']['max_factors'] < 1 or c['model']['max_interactions'] < 0):
         raise ValueError('Invalid model budget')
     from .binning import DEFAULTS as bin_defaults
-    from .model import ALL_STATE_COVARIATES, CLUSTER_DEFAULTS, DEFAULT_NUISANCE_COVARIATES, GROUP_DEFAULTS
+    from .model import (ALL_STATE_COVARIATES, CLUSTER_DEFAULTS, DEFAULT_NUISANCE_COVARIATES,
+                        DECONFOUNDING_DEFAULTS, GROUP_DEFAULTS)
     bins=c.setdefault('binning',{})
     model=c['model']
     covs=model.setdefault('nuisance_covariates',list(DEFAULT_NUISANCE_COVARIATES))
@@ -89,6 +91,34 @@ def validate_config(c):
     clustering=model.setdefault('factor_clustering',{})
     if not isinstance(clustering,dict):
         raise ValueError('model.factor_clustering must be a mapping')
+    deconf_path='model.factor_clustering.deconfounding'
+    configured_deconf=clustering.get('deconfounding',{})
+    if not isinstance(configured_deconf,Mapping):
+        raise ValueError(f'{deconf_path} must be a mapping')
+    unknown=set(configured_deconf)-set(DECONFOUNDING_DEFAULTS)
+    if unknown:
+        raise ValueError(f'Unknown {deconf_path} keys: {sorted(unknown, key=str)}')
+    deconf={**DECONFOUNDING_DEFAULTS, **configured_deconf}
+    for key in ('enabled','top_cluster_conditioning','within_partition_guard','temporal_lag_audit'):
+        if type(deconf[key]) is not bool:
+            raise ValueError(f'{deconf_path}.{key} must be boolean')
+    for key,minimum in [('min_partition_rows',3),('temporal_max_lag',1)]:
+        if type(deconf[key]) is not int or deconf[key]<minimum:
+            raise ValueError(f'{deconf_path}.{key} must be an integer >= {minimum}')
+    max_float=float(np.finfo(float).max)
+    for key,low,high in [
+        ('max_condition_number',1.0,1e12),
+        ('min_marginal_slope',0.0,max_float),
+        ('min_within_partition_corr',0.0,1.0),
+        ('within_partition_conflict_scale',0.0,1.0),
+        ('temporal_reverse_penalty',0.0,1.0),
+        ('temporal_margin',0.0,1.0),
+    ]:
+        value=deconf[key]
+        if type(value) not in (int,float) or not low<=value<=high:
+            bounds=f'>= {low:g}' if high==max_float else f'within [{low:g},{high:g}]'
+            raise ValueError(f'{deconf_path}.{key} must be finite and {bounds}')
+    clustering['deconfounding']=deconf
     for key,value in CLUSTER_DEFAULTS.items():
         clustering.setdefault(key,value)
     for key in ('enabled','residualize_state','use_absolute_correlation'):
@@ -101,6 +131,8 @@ def validate_config(c):
         raise ValueError('Invalid model.factor_clustering.linkage')
     if clustering['within_cluster_aggregation'] not in ('complex_envelope','weighted_mean'):
         raise ValueError('Invalid model.factor_clustering.within_cluster_aggregation')
+    if not isinstance(clustering['weighting_mode'],str) or clustering['weighting_mode'] not in ('redundancy_discount','normalized_sum'):
+        raise ValueError('Invalid model.factor_clustering.weighting_mode')
     model.setdefault('state_dependent',False)
     if not isinstance(bins['enabled'],bool) or bins['mode']!='fixed_gaussian':
         raise ValueError('binning requires a boolean enabled and mode fixed_gaussian')
@@ -134,9 +166,24 @@ def validate_config(c):
                     or (key=='overlap_factor' and value==0) or (key=='min_group_penalized_gain' and value==1)):
                 raise ValueError(f'Invalid {section}.{key}')
     from .network import selection_settings,POLICY
-    if not isinstance(model.get('network_selection',{}),dict):
+    configured_selection=model.get('network_selection',{})
+    if not isinstance(configured_selection,dict):
         raise ValueError('model.network_selection must be a mapping')
+    sparse_path='model.network_selection.sparse_scaling'
+    if not isinstance(configured_selection.get('sparse_scaling',{}),Mapping):
+        raise ValueError(f'{sparse_path} must be a mapping')
     selection=selection_settings(c);c['model']['network_selection']=selection
+    sparse_cfg=selection['sparse_scaling']
+    for key in ('enabled','scale_selection_score'):
+        if not isinstance(sparse_cfg[key],bool):
+            raise ValueError(f'{sparse_path}.{key} must be boolean')
+    for key in ('reference_active_fraction','min_scale','exponent','dof_floor_coef'):
+        value=sparse_cfg[key]
+        fraction=key in ('reference_active_fraction','min_scale')
+        if (isinstance(value,bool) or not isinstance(value,(int,float))
+                or not 0<=value<=float(np.finfo(float).max) or (fraction and not 0<value<=1)):
+            bounds='within (0,1]' if fraction else 'nonnegative'
+            raise ValueError(f'{sparse_path}.{key} must be finite and {bounds}')
     if selection['method']!=POLICY:
         raise ValueError('model.network_selection.method must be '+POLICY)
     if selection['screening_mode'] not in ('all_wt_penalized','cell_oob'):

@@ -122,6 +122,7 @@ def fit(c,event_limit=None):
             WHERE key IN ('screening_mode','training_evidence','oob_scope')''').fetchall())
         network.execute('''COPY (SELECT event_id,gene_id,factor_id,gene_symbol,status,
             response_score,supported_adjacent_pairs,quality_status,fit_gain,partial_r2,penalized_fit_gain,stability,
+            factor_active_fraction,effective_rows,effective_min_partial_r2,
             oob_fit_gain,oob_positive_gain_fraction,bootstrap_successes,bootstrap_positive_gain_fraction,bootstrap_effect_agreement,
             bootstrap_gain_mean,normalized_fit_gain,normalized_response,selection_score,
             selection_rank,selected,WT_weight

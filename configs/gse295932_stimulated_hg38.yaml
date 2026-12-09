@@ -101,6 +101,13 @@ model:
     min_response_score: 0.0
     min_partial_r2: 0.05
     min_penalized_fit_gain: 0.0
+    sparse_scaling:
+      enabled: true
+      reference_active_fraction: 0.25
+      exponent: 0.5
+      min_scale: 0.35
+      dof_floor_coef: 0.5
+      scale_selection_score: true
     bootstrap_repeats: 0
     bootstrap_seed: 42
     weights:
@@ -122,6 +129,20 @@ model:
     residualize_state: true
     use_absolute_correlation: true
     within_cluster_aggregation: complex_envelope
+    weighting_mode: redundancy_discount
+    deconfounding:
+      enabled: true
+      top_cluster_conditioning: true
+      max_condition_number: 15.0
+      min_marginal_slope: 1.0e-6
+      within_partition_guard: true
+      min_within_partition_corr: 0.1
+      within_partition_conflict_scale: 0.25
+      min_partition_rows: 6
+      temporal_lag_audit: true
+      temporal_max_lag: 5
+      temporal_reverse_penalty: 0.0
+      temporal_margin: 0.05
   group_gates:
     min_group_penalized_gain: 0.05
     min_group_rows: 12
