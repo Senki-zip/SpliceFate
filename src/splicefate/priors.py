@@ -11,8 +11,8 @@ from numba import njit
 
 class Fasta:
     def __init__(self,path):
-        self.file=Path(path).open('rb')
         self.index={l.split()[0]:tuple(map(int,l.split()[1:5])) for l in Path(str(path)+'.fai').read_text().splitlines()}
+        self.file=Path(path).open('rb')
     def fetch(self,chrom,start,end):
         n,offset,bases,width=self.index[chrom];start=max(0,start);end=min(n,end)
         if end<=start:return b''
@@ -60,6 +60,29 @@ def event_windows(event,width):
 
 def build_priors(data,c,output=None):
     db=duckdb.connect(c['input']['database'],read_only=True)
+    try:
+        result,X=_build_priors(data,c,db,keep_lazy=output is not None)
+    finally:
+        db.close()
+    if output is not None:
+        from .storage import save_priors,load_priors
+        save_priors(output,result)
+        result=load_priors(output)
+    return result,X
+
+
+def _eligible_events(data,cfg):
+    if not data['events']:return
+    counts=data['C'].tocsc()
+    bounds=counts.indptr[data['offsets']]
+    for e,(start,end) in enumerate(zip(bounds,bounds[1:])):
+        values=counts.data[start:end]
+        if values.sum()<cfg['min_event_molecules']:continue
+        rows=counts.indices[start:end][values>0]
+        if np.unique(rows).size>=cfg['min_event_cells']:yield e
+
+
+def _build_priors(data,c,db,keep_lazy):
     db.execute("SET file_search_path='"+str(Path(c['input']['database']).parent).replace("'","''")+"'")
     assembly=c['assembly'];species='Homo_sapiens' if assembly=='hg38' else 'Mus_musculus'
     names={r[0] for r in db.execute('SHOW TABLES').fetchall()}
@@ -111,6 +134,7 @@ def build_priors(data,c,output=None):
         a,b=identities.get(a,a),identities.get(b,b)
         if construct or condition or not a or not b or a==b:continue
         if allowed_factors is not None and (a not in allowed_factors or b not in allowed_factors):continue
+        if a not in factors or b not in factors:continue
         if factors[a][0] not in expressed or factors[b][0] not in expressed:continue
         if source=='IntAct':
             allowed=['direct_physical','physical_association','covalent_binding']
@@ -128,7 +152,7 @@ def build_priors(data,c,output=None):
     for source,cid,fid in db.execute('SELECT source,complex_id,factor_id FROM '+complex_view+' WHERE factor_id IS NOT NULL').fetchall():
         fid=identities.get(fid,fid)
         if allowed_factors is not None and fid not in allowed_factors:continue
-        if factors[fid][0] in expressed:complexes[(source,cid)].add(fid)
+        if fid in factors and factors[fid][0] in expressed:complexes[(source,cid)].add(fid)
     for (source,cid),members in complexes.items():
         for a in members:
             for b in members-{a}:
@@ -150,7 +174,8 @@ def build_priors(data,c,output=None):
         universe.update(discovered);frontier=discovered
         if not frontier:break
     gids=[factors[f][0] for f in sorted(universe)]
-    factor_ids=sorted(universe);gene_indices=[list(data['genes'].gene).index(factors[f][0]) for f in factor_ids]
+    gene_index={g:j for j,g in enumerate(data['genes'].gene)}
+    factor_ids=sorted(universe);gene_indices=[gene_index[factors[f][0]] for f in factor_ids]
     N=data['G'][:,gene_indices].multiply(data['scales'][:,None]).toarray()
     X=np.log1p(N)
     relation=db.execute('''SELECT DISTINCT v.factor_id,v.source,v.source_motif_id,v.motif_id,v.evidence,m.matrix_json
@@ -160,26 +185,30 @@ def build_priors(data,c,output=None):
     mat={r[3]:json.loads(r[5]) for r in relation};links=collections.defaultdict(list)
     for f,source,sid,mid,ev,_ in relation:links[mid].append((f,source,sid,ev))
     windows=[];seqs=[];starts=[];ends=[];pos=0
-    fasta=Fasta(c['input']['fasta']);encoding=np.full(256,4,dtype=np.uint8)
+    chrom_windows=collections.defaultdict(list)
+    encoding=np.full(256,4,dtype=np.uint8)
     for k,b in enumerate(b'ACGT'):encoding[b]=k
-    eligible=[]
-    for e,event in enumerate(data['events']):
-        counts=data['C'][:,data['offsets'][e]:data['offsets'][e+1]]
-        nn=np.asarray(counts.sum(1)).ravel()
-        if (nn>0).sum()<c['priors']['min_event_cells'] or nn.sum()<c['priors']['min_event_molecules']:continue
-        eligible.append(e)
-        for left,right in event_windows(event,c['priors']['window_bp']):
-            sequence=encoding[np.frombuffer(fasta.fetch(event['chromosome'],left,right),dtype=np.uint8)]
-            right=left+len(sequence)
-            if event['strand']=='-':
-                sequence=sequence[::-1].copy();good=sequence<4;sequence[good]=3-sequence[good]
-            windows.append((e,left,right));seqs.append(sequence);starts.append(pos);pos+=len(sequence);ends.append(pos)
-    fasta.file.close()
+    eligible=list(_eligible_events(data,c['priors']))
+    fasta=Fasta(c['input']['fasta'])
+    try:
+        for e in eligible:
+            event=data['events'][e];chrom=event['chromosome']
+            for left,right in event_windows(event,c['priors']['window_bp']):
+                sequence=encoding[np.frombuffer(fasta.fetch(chrom,left,right),dtype=np.uint8)]
+                right=left+len(sequence)
+                if event['strand']=='-':
+                    sequence=sequence[::-1].copy();good=sequence<4;sequence[good]=3-sequence[good]
+                window=(e,left,right)
+                windows.append(window);chrom_windows[chrom].append(window)
+                seqs.append(sequence);starts.append(pos);pos+=len(sequence);ends.append(pos)
+    finally:
+        fasta.file.close()
     seq=np.concatenate(seqs) if seqs else np.zeros(0,dtype=np.uint8)
+    starts_arr=np.asarray(starts,np.int64);ends_arr=np.asarray(ends,np.int64)
     anchors=collections.defaultdict(list)
     for mid,matrix in mat.items():
         weights,cut=pwm_threshold(matrix,c['priors']['motif_pvalue'])
-        scores,locations=scan(seq,np.asarray(starts,np.int64),np.asarray(ends,np.int64),weights)
+        scores,locations=scan(seq,starts_arr,ends_arr,weights)
         for j in np.flatnonzero(scores>=cut):
             e,left,right=windows[j];event=data['events'][e];loc=int(locations[j]);length=len(matrix)
             start=left+loc if event['strand']=='+' else right-loc-length
@@ -191,15 +220,14 @@ def build_priors(data,c,output=None):
     old_to_new=identities
     exp=db.execute('''SELECT experiment_id,factor_id,cell_tissue,assay,source_accession FROM candidate_nonperturbed_binding_experiments''').fetchall()
     exp={r[0]:(old_to_new.get(r[1],r[1]),*r[2:]) for r in exp if old_to_new.get(r[1],r[1]) in universe}
-    for chrom in sorted({e['chromosome'] for e in data['events']}):
+    for chrom,local_windows in sorted(chrom_windows.items()):
         rows=db.execute('''SELECT start0,end0,strand,experiment_id,peak_id FROM clip_peaks_original
               WHERE chromosome=? AND experiment_id IN (SELECT unnest(?)) ORDER BY start0''',[chrom,list(exp)]).fetchall()
         if not rows:continue
         begin=np.array([r[0] for r in rows]);end=np.array([r[1] for r in rows])
         maxlen=int(np.max(end-begin))
-        for e,left,right in windows:
+        for e,left,right in local_windows:
             event=data['events'][e]
-            if event['chromosome']!=chrom:continue
             lo=np.searchsorted(begin,left-maxlen,side='left');hi=np.searchsorted(begin,right,side='left')
             for j in range(lo,hi):
                 start,stop,strand,eid,pid=rows[j]
@@ -210,7 +238,7 @@ def build_priors(data,c,output=None):
     # Normalize evidence once; generate candidate rows one event at a time.
     by_event=collections.defaultdict(dict)
     for (e,f),records in anchors.items():
-        by_event[e][f]=list({json.dumps(r,sort_keys=True):r for r in records}.values())
+        by_event[e][f]=list({tuple(sorted(r.items())):r for r in records}.values())
     del anchors
     neighbors=collections.defaultdict(list)
     for (a,b),ev in selected_pairs.items():
@@ -240,15 +268,10 @@ def build_priors(data,c,output=None):
             'restrict_partners_to_splicing_factors':bool(restrict_partners),
             'splicing_factor_ids':[f for f in factor_ids if splicing_catalog is None or f in splicing_catalog or f in seed_ids],
             'seed_factor_ids':seeds,'pairs':[{'members':list(k),'evidence':v} for k,v in selected_pairs.items()],
-            'events':generated if output is not None else dict(generated.items()),
+            'events':generated if keep_lazy else dict(generated.items()),
             'eligible_events':eligible,'matrices_scanned':len(mat),'assembly':assembly,
             'motif_threshold_interpretation':'per-position per-motif under iid uniform background; not FDR',
             'source':'native '+assembly+' rescanning plus native CLIP',
             'RNA_expression_proxy_not_measured_activity':True,
             'factor_retrieval_depth':depth,'partner_hops':c['priors'].get('partner_hops',1)}
-    db.close()
-    if output is not None:
-        from .storage import save_priors,load_priors
-        save_priors(output,result)
-        result=load_priors(output)
     return result,X

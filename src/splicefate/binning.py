@@ -10,6 +10,7 @@ import pandas as pd
 
 DEFAULTS = dict(enabled=True, mode='fixed_gaussian', n_bins=50, min_cells_per_bin=10,
                 overlap_factor=2., min_support_cells=5, min_oob_bins=4)
+SUPPORT_KERNEL_THRESHOLD = 1e-3
 PARTITION = ['branch', 'stage', 'batch']
 BIN_COLUMNS = ['bin_id', *PARTITION, 'pseudotime', 'ess', 'support_cells', 'valid']
 ARRAY_NAMES = ('K_raw', 'W_agg', 'K_eff', 'M_cell', 'centers', 'sigmas', 'valid', 'ess', 'support_cells')
@@ -121,12 +122,12 @@ def fit_bin_plan(frame, times, c):
     for labels, ix, centers, sigma, kernel in blocks:
         start = len(records)
         raw[start:start + len(centers), ix] = kernel
-        supports = np.count_nonzero(kernel > 0, axis=1)
+        supports = np.count_nonzero(kernel >= SUPPORT_KERNEL_THRESHOLD, axis=1)
         sums = kernel.sum(1)
         sum_squares = np.square(kernel).sum(1)
         ess = np.divide(sums ** 2, sum_squares, out=np.zeros_like(sums), where=sum_squares > 0)
         for j, center in enumerate(centers):
-            valid = sums[j] > 0 and supports[j] >= cfg['min_support_cells']
+            valid = sums[j] > 0 and supports[j] >= cfg['min_support_cells'] and ess[j] >= cfg['min_support_cells']
             records.append((start + j, *labels, center, ess[j], supports[j], valid, sigma))
 
     bins = pd.DataFrame(records, columns=[*BIN_COLUMNS, 'sigma'])

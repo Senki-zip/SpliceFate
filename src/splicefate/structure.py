@@ -1,6 +1,7 @@
 """Observed-chain reconstruction with event-specific eligibility and simplex constraints."""
 from __future__ import annotations
 import json
+import math
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -30,11 +31,16 @@ def load_structures(data,models,c):
         if m['status'] == 'ok':
             events_by_gene.setdefault(m['gene_id'], []).append(m['event_index'])
     genes = set(events_by_gene)
-    root=Path(c['input']['genes']);counts=sparse.load_npz(root/'isoform_counts.npz').tocsr()
-    records_by_gene={}
+    root=Path(c['input']['genes']);counts=sparse.load_npz(root/'isoform_counts.npz').tocsc()
+    records_by_gene={};total_isoforms=0
     for chunk in pd.read_csv(root/'isoforms.tsv',sep='\t',chunksize=20000):
+        total_isoforms+=len(chunk)
         chosen=chunk[chunk.gene.isin(genes)]
         for index,r in zip(chosen.index,chosen.to_dict('records')):records_by_gene.setdefault(r['gene'],[]).append((index,r))
+    # Legacy in-memory callers may supply only the event records.
+    n_cells=len(data['cells']) if 'cells' in data else data.get('C',counts).shape[0]
+    if counts.shape!=(n_cells,total_isoforms):
+        raise ValueError('Isoform count axes differ from cells.tsv or isoforms.tsv')
     totals=np.asarray(counts.sum(0)).ravel();result={}
     for gene in sorted(genes):
         group=records_by_gene.get(gene,[])
@@ -59,38 +65,65 @@ def reconstruct(prior,maps,targets,lam):
     prior=np.asarray(prior,float)
     if np.any(prior<=0) or not np.isclose(prior.sum(),1):raise ValueError('Strictly positive reference composition required')
     if not targets:return prior.copy(),{'status':'no_event_constraint','rank':0,'conflict':None}
-    constraints=[];J=[]
+    constraints=[];ce_constraints=[];J=[]
     for e,target in targets.items():
-        assignment=np.asarray(maps[e],int);target=np.asarray(target,float)
+        assignment=np.asarray(maps[e],int)
+        try:
+            if np.iscomplexobj(target):raise ValueError('Complex branch target')
+            target=np.asarray(target,float)
+        except (TypeError,ValueError,OverflowError) as exc:
+            raise ValueError(f'Invalid branch target for event {e}') from exc
+        if (target.ndim!=1 or not target.size or not np.all(np.isfinite(target)&(target>=0))
+                or assignment.shape!=prior.shape or np.any(assignment>=target.size)):
+            raise ValueError(f'Invalid branch target for event {e}')
         H=np.array([assignment==k for k in range(len(target))],float);D=H.sum(0)
-        den=D@prior
+        den=float(D@prior)
         if den<=1e-12:continue
-        pred=H@prior/den
-        if np.any(H.sum(1)==0):
-            # Legal observed structures cannot realize all branch targets; report residual later.
-            pass
         constraints.append((H,D,target))
-        J.extend((H[:-1]*den-(H[:-1]@prior)[:,None]*D)/(den**2))
-    if not constraints:return prior.copy(),{'status':'structure_unresolved','rank':0,'conflict':None}
+        cov=H.sum(1)>0
+        target_cov=target[cov]
+        scale=float(target_cov.max())
+        if scale>0:
+            H_cov=H[cov]
+            scaled=target_cov/scale
+            ce_constraints.append((H_cov,D,scaled/float(scaled.sum())))
+            if H_cov.shape[0]>=2:
+                pred_cov=H_cov[:-1]@prior/den
+                J.extend((H_cov[:-1]-pred_cov[:,None]*D)/den)
+    if not constraints:
+        return prior.copy(),{'status':'structure_unresolved','rank':0,'conflict':None}
+
+    rank=int(np.linalg.matrix_rank(np.asarray(J),tol=1e-7)) if J else 0
+
+    def conflict(pi):
+        # Average contributions before summing to avoid overflow across events.
+        residuals=(np.abs((H@pi)/max(float(D@pi),1e-12)-target) for H,D,target in constraints)
+        try:return math.fsum(float(r)/len(constraints) for event in residuals for r in event)
+        except OverflowError:return float('inf')
+
+    if not ce_constraints:
+        return prior.copy(),{'status':'structure_unresolved','rank':rank,'conflict':conflict(prior)}
+
+    log_prior=np.log(prior)
+    weight=lam/len(ce_constraints)
     def objective(z):
         log_pi=log_softmax(z);pi=np.exp(log_pi)
-        log_ratio=log_pi-np.log(prior)
+        log_ratio=log_pi-log_prior
         value=float(np.sum(pi*log_ratio));grad=log_ratio+1
-        for H,D,target in constraints:
-            num=np.maximum(H@pi,1e-12);den=max(D@pi,1e-12)
-            value+=lam/len(constraints)*float(-np.sum(target*np.log(num/den)))
-            grad+=lam/len(constraints)*(-H.T@(target/num)+D/den)
+        for H,D,target in ce_constraints:
+            num=H@pi+1e-12;den=D@pi+1e-12
+            value+=weight*float(-target@(np.log(num)-np.log(den)))
+            grad+=weight*(-H.T@(target/num)+D/den)
         return value,pi*(grad-grad@pi)
-    fit=minimize(objective,np.log(prior),jac=True,method='L-BFGS-B',options={'maxiter':300,'ftol':1e-10})
+    options={'maxiter':300,'ftol':1e-10}
+    fit=minimize(objective,log_prior,jac=True,method='L-BFGS-B',options=options)
+    if np.min(prior)<1e-6:
+        alternative=minimize(objective,np.zeros(len(prior)),jac=True,method='L-BFGS-B',options=options)
+        if alternative.success and (not fit.success or objective(alternative.x)[0]<objective(fit.x)[0]):
+            fit=alternative
     if not fit.success:return prior.copy(),{'status':'structure_optimizer_not_converged','rank':0,'conflict':None}
-    pi = softmax(fit.x)
-    residuals = []
-    for H, D, target in constraints:
-        den = max(float(D @ pi), 1e-12)
-        residuals.append(np.sum(np.abs((H @ pi) / den - target)))
-    conflict = float(np.mean(residuals))
-    rank=int(np.linalg.matrix_rank(np.asarray(J),tol=1e-7)) if len(J) else 0
-    return pi,{'status':'ok' if rank>=len(prior)-1 else 'structure_unresolved','rank':rank,'conflict':conflict}
+    pi=softmax(fit.x)
+    return pi,{'status':'ok' if rank>0 and rank>=len(prior)-1 else 'structure_unresolved','rank':rank,'conflict':conflict(pi)}
 
 
 def structure_predictions(structures,event_wt,event_new,c):
@@ -138,7 +171,7 @@ def iter_structure_predictions(jobs,workers=1):
         return
     from concurrent.futures import ProcessPoolExecutor,wait,FIRST_COMPLETED
     import multiprocessing as mp
-    with ProcessPoolExecutor(max_workers=workers,mp_context=mp.get_context('fork'),initializer=_structure_worker_init) as pool:
+    with ProcessPoolExecutor(max_workers=workers,mp_context=mp.get_context('spawn'),initializer=_structure_worker_init) as pool:
         iterator=iter(jobs);pending=set()
         for job in iterator:
             pending.add(pool.submit(_gene_prediction,job))

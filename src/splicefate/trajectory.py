@@ -1,10 +1,10 @@
 """Expression reference clustering and count-aware WT splicing calibration."""
 from __future__ import annotations
+from collections import Counter
 import numpy as np
 import pandas as pd
 from scipy import sparse
 from scipy.sparse.csgraph import connected_components
-from sklearn.metrics import pairwise_distances
 import anndata as ad
 import scanpy as sc
 
@@ -34,19 +34,33 @@ def reference_clustering(data,c):
     labels=a.obs[key].astype(str).to_numpy()
     if enabled and cfg['paga']['enabled']:
         sc.tl.paga(a,groups=key)
-        cats=list(a.obs[key].cat.categories)
-        conn=a.uns['paga']['connectivities'].toarray()
-        _,labs=connected_components(sparse.csr_matrix(conn>=cfg['paga']['connectivity_threshold']),directed=False)
-        for k in sorted(set(labs)):
-            own=np.flatnonzero(labs==k)
-            size=np.isin(labels,np.asarray(cats)[own]).sum()
-            others=np.flatnonzero(labs!=k)
-            if size<cfg['paga']['min_cells_per_lineage'] and len(others):
-                scores=conn[np.ix_(own,others)]
-                if scores.max()>0:
-                    target=others[np.unravel_index(scores.argmax(),scores.shape)[1]]
-                    labs[own]=labs[target]
-        labels=np.array(['L'+str(labs[cats.index(v)]) for v in labels])
+        cats=a.obs[key].cat.categories.astype(str)
+        # Canonicalize category order before assigning lineage IDs or breaking ties.
+        order=np.argsort(cats)
+        cats=cats[order]
+        conn=a.uns['paga']['connectivities'].toarray()[np.ix_(order,order)]
+        conn=np.maximum(conn,conn.T)
+        connected=(conn>0)&(conn>=cfg['paga']['connectivity_threshold'])
+        _,labs=connected_components(sparse.csr_matrix(connected),directed=False)
+        sizes=Counter(labels)
+        category_sizes=np.array([sizes[cat] for cat in cats])
+        minimum=cfg['paga']['min_cells_per_lineage']
+        while True:
+            components=sorted([np.flatnonzero(labs==k) for k in np.unique(labs)],key=lambda ix:ix[0])
+            small=sorted((category_sizes[ix].sum(),ix[0],ix) for ix in components
+                         if category_sizes[ix].sum()<minimum)
+            for _,_,own in small:
+                neighbors=[ix for ix in components if ix[0]!=own[0]]
+                if not neighbors:continue
+                scores=[conn[np.ix_(own,ix)].max() for ix in neighbors]
+                target=int(np.argmax(scores))
+                if scores[target]>0:
+                    labs[own]=labs[neighbors[target][0]]
+                    break
+            else:
+                break
+        lineages={cats[i]:f'L{k}' for k,indices in enumerate(components) for i in indices}
+        labels=np.array([lineages[v] for v in labels])
     counts=pd.Series(labels).value_counts()
     if not enabled:
         cohorts=np.repeat('global',len(labels));method='dpt';fallback='clustering_disabled_single_context'
@@ -66,7 +80,62 @@ def reference_clustering(data,c):
     return frame,a.obsm['X_pca'][:,:cfg['n_pcs']],a.obsp['connectivities'].tocsr(),method,meta
 
 
-def splicing_distances(data,c):
+def _canonical_positive_graph(graph):
+    graph=sparse.csr_matrix(graph)
+    if not graph.has_canonical_format or not np.all(graph.data>0):
+        graph=graph.copy()
+        graph.sum_duplicates()
+        graph.data[~(graph.data>0)]=0
+        graph.eliminate_zeros()
+    return graph
+
+
+def _graph_edges(graph):
+    edges=graph.tocoo(copy=False)
+    keep=edges.row!=edges.col
+    return edges.row[keep],edges.col[keep]
+
+
+def splicing_distances(data,c,graph=None):
+    gene_event_counts=Counter(event['gene'] for event in data['events'])
+    if graph is not None:
+        # Use the CSR structure to visit only edges from cells observed at this event.
+        graph=_canonical_positive_graph(graph)
+        rows,cols=_graph_edges(graph)
+        edge_ids=sparse.csr_matrix((np.arange(len(rows)),(rows,cols)),shape=graph.shape)
+        counts=data['C'].tocsc()
+        numer=np.zeros(len(rows));mass=np.zeros(len(rows));shared=np.zeros(len(rows),int)
+        cell_index=np.full(graph.shape[0],-1)
+        s=c['trajectory']['prior_strength']
+        for e,event in enumerate(data['events']):
+            start,end=data['offsets'][e:e+2]
+            event_counts=counts[:,start:end].tocoo()
+            positive=event_counts.data>0
+            cells,cell_rows=np.unique(event_counts.row[positive],return_inverse=True)
+            if len(cells)<c['priors']['min_event_cells'] or not len(cells):continue
+            C=np.zeros((len(cells),end-start))
+            np.add.at(C,(cell_rows,event_counts.col[positive]),event_counts.data[positive])
+            N=C.sum(1)
+            prior=(C.sum(0)+.5)/(C.sum()+.5*C.shape[1])
+            root=np.sqrt((C+s*prior)/(N[:,None]+s))
+            rel=N/(N+s)
+            cell_index[cells]=np.arange(len(cells))
+            edges=edge_ids[cells].tocoo()
+            dst=cell_index[edges.col]
+            supported=dst>=0
+            src,dst,ix=edges.row[supported],dst[supported],edges.data[supported]
+            distance=np.maximum(0,1-np.einsum('ij,ij->i',root[src],root[dst]))
+            pairrel=np.minimum(rel[src],rel[dst])
+            count=gene_event_counts[event['gene']]
+            numer[ix]+=pairrel*distance/count;mass[ix]+=pairrel/count;shared[ix]+=1
+            cell_index[cells]=-1
+        d=np.divide(numer,mass,out=np.zeros_like(numer),where=mass>0)
+        reliability=np.minimum(1,shared/c['trajectory']['reliability_events'])
+        reliability[shared<c['trajectory']['min_shared_events']]=0
+        result=tuple(sparse.csr_matrix((values,(rows,cols)),shape=graph.shape) for values in (d,reliability))
+        for matrix in result:matrix.eliminate_zeros()
+        return result
+
     n=len(data['cells']);numer=np.zeros((n,n));mass=np.zeros((n,n));shared=np.zeros((n,n),int)
     for e,event in enumerate(data['events']):
         C=data['C'][:,data['offsets'][e]:data['offsets'][e+1]].toarray().astype(float)
@@ -78,7 +147,7 @@ def splicing_distances(data,c):
         root=np.sqrt(P);distance=np.maximum(0,1-root@root.T)
         rel=N/(N+s);pairrel=np.minimum(rel[:,None],rel[None,:])
         pairrel*=valid[:,None]&valid[None,:]
-        count=sum(x['gene']==event['gene'] for x in data['events'])
+        count=gene_event_counts[event['gene']]
         numer+=pairrel*distance/count;mass+=pairrel/count
         shared+=valid[:,None]&valid[None,:]
     d=np.divide(numer,mass,out=np.zeros_like(numer),where=mass>0)
@@ -99,9 +168,9 @@ def stage_rank(values,raw):
 
 
 def trajectory_contexts(frame,graph,c):
+    graph=_canonical_positive_graph(graph)
     isolated=frame.stage.isin(c['trajectory']['isolate_stages']).to_numpy()
-    scope=frame.model_context.astype(str).to_numpy(copy=True)
-    if 'shared_small' in scope:scope[:]='shared_all_WT'
+    scope=frame.model_context.astype(str).to_numpy()
     scope=np.array([s+(':isolated:'+str(v) if iso else ':development') for s,v,iso in zip(scope,frame.stage,isolated)])
     for context in sorted(set(scope)):
         subset=np.flatnonzero(scope==context)
@@ -131,6 +200,7 @@ def select_root(frame,ix,c):
 
 def initial_times(frame,pcs,graph,method,c):
     if method!='dpt':raise ValueError('Initial ordering must use DPT')
+    graph=_canonical_positive_graph(graph)
     stage=pd.to_numeric(frame.stage_order).to_numpy(float)
     n=len(frame);times=np.zeros(n);branches=np.empty(n,dtype=object);diagnostics=[]
     for branch,ix in trajectory_contexts(frame,graph,c):
@@ -167,27 +237,34 @@ def initial_times(frame,pcs,graph,method,c):
 
 def calibrate(base,branches,frame,pcs,graph,dS,reliability,weight):
     if weight==0:return base.copy()
-    if not np.any(reliability*(graph.toarray()>0)):return base.copy()
-    dg=pairwise_distances(pcs);scale=np.median(dg[graph.toarray()>0]);dg/=max(scale,1e-12)
-    # Comparable reference distance scale; unsupported S pairs contribute exactly no change.
-    ss=dS[(reliability>0)&(graph.toarray()>0)]
-    ds=dS/max(float(np.median(ss)) if len(ss) else 1,1e-12)
+    graph=_canonical_positive_graph(graph)
+    row,col=_graph_edges(graph)
+    if not len(row):return base.copy()
+    dg_all=np.linalg.norm(pcs[row]-pcs[col],axis=1)
+    scale=max(float(np.median(dg_all)),1e-12)
+    if sparse.issparse(reliability):reliability=reliability.tocsr()
+    weights=np.asarray(reliability[row,col]).ravel()
+    supported=weights>0
+    if not supported.any():return base.copy()
+    row,col,weights=row[supported],col[supported],weights[supported]
+    dg=dg_all[supported]/scale
+    if sparse.issparse(dS):dS=dS.tocsr()
+    ds=np.asarray(dS[row,col]).ravel()
+    # Treat roundoff in 1 - dot(sqrt(p), sqrt(q)) as zero before scaling.
+    ds=np.where(ds<=8*np.finfo(float).eps,0.,ds)
+    ds=ds/max(float(np.median(ds)),1e-12)
+    # Preserve DPT orientation and adjust local gaps using observed composition.
+    magnitude=np.clip(ds/np.maximum(dg+ds,1e-12),1e-6,1.)
+    scores=sparse.csr_matrix((np.sign(base[col]-base[row])*magnitude,(row,col)),shape=graph.shape)
+    rel=sparse.csr_matrix((weights,(row,col)),shape=graph.shape)
     from .intron_time import local_order_correction
     times=base.copy();stage=pd.to_numeric(frame.stage_order).to_numpy()
-    for branch in sorted(set(branches)):
-        ix=np.flatnonzero(branches==branch)
+    labels=pd.Series(branches)
+    for ix in labels.groupby(labels).indices.values():
         if len(ix)<3:continue
-        mask=graph[ix][:,ix].toarray()>0
-        gd=dg[np.ix_(ix,ix)];w=reliability[np.ix_(ix,ix)]
-        if not np.any(w*mask):continue
-        # Composition is undirected: preserve DPT orientation while asking similar
-        # observed S states to have closer local gaps, not a second global ordering.
-        distance=ds[np.ix_(ix,ix)]
-        magnitude=np.clip(distance/np.maximum(gd+distance,1e-12),1e-6,1.)
-        score=np.sign(base[ix][None,:]-base[ix][:,None])*magnitude
-        subgraph=graph[ix][:,ix]
-        times[ix],_=local_order_correction(base[ix],subgraph,sparse.csr_matrix(score*mask),
-            sparse.csr_matrix(w*mask),weight,stage[ix])
+        w=rel[ix][:,ix]
+        if not w.nnz:continue
+        times[ix],_=local_order_correction(base[ix],graph[ix][:,ix],scores[ix][:,ix],w,weight,stage[ix])
     return times
 
 
@@ -220,16 +297,19 @@ def prepare_trajectory(data,c):
         intron_counts=load_intron_counts(c['input']['intron_counts'],list(frame.cell),c['assembly'])
     velocity=None
     if c['input'].get('velocity_times'):
-        velocity=aligned_cells(pd.read_csv(c['input']['velocity_times'],sep='\t'),list(frame.cell))
+        velocity=aligned_cells(pd.read_csv(c['input']['velocity_times'],sep='\t',dtype={'cell':str}),list(frame.cell))
         if 'qc_pass' not in velocity or 'latent_time' not in velocity:
             raise ValueError('Velocity input needs shared latent_time and qc_pass columns')
     unavailable={d['context'] for d in diag if d['status']=='trajectory_direction_unavailable'}
     t=base.copy()
-    if calibration_mode in ('composition','hybrid'):
-        ds,rel=splicing_distances(data,c)
-        for branch in unavailable:
-            ix=np.flatnonzero(branches==branch);rel[ix,:]=0;rel[:,ix]=0
-        t=calibrate(base,branches,frame,pcs,graph,ds,rel,c['trajectory']['splice_weight'])
+    splice_weight=c['trajectory']['splice_weight']
+    if calibration_mode in ('composition','hybrid') and splice_weight>0:
+        ds,rel=splicing_distances(data,c,graph=graph)
+        if unavailable:
+            available=~np.isin(branches,list(unavailable))
+            rel=rel.multiply(available[:,None]).multiply(available[None,:]).tocsr()
+            rel.eliminate_zeros()
+        t=calibrate(base,branches,frame,pcs,graph,ds,rel,splice_weight)
     if intron_counts is not None:
         from .intron_time import calibrate_intron_time
         valid=~frame.branch.isin(unavailable).to_numpy()

@@ -1,9 +1,16 @@
 # Transport to the unmodified official CytoTRACE 0.3.1 source.
 args <- commandArgs(trailingOnly=TRUE)
 folder <- args[1]
-.libPaths(args[3], include.site=FALSE)
+lib <- args[3]
+if (nzchar(lib) && dir.exists(lib)) {
+  .libPaths(lib, include.site=FALSE)
+}
 required <- c("Matrix", "HiClimR", "ccaPP", "nnls")
-for (pkg in required) loadNamespace(pkg)
+missing <- required[!vapply(required, requireNamespace, logical(1), quietly=TRUE)]
+if (length(missing)) {
+  writeLines(paste("Missing R packages:", paste(missing, collapse=", ")), stderr())
+  quit(status=20)
+}
 source(args[2])
 mat <- as.matrix(Matrix::readMM(file.path(folder, "counts.mtx")))
 rownames(mat) <- readLines(file.path(folder, "genes.txt"))

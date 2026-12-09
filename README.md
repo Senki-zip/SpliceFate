@@ -27,8 +27,8 @@ Python 和 R 默认从当前环境的 PATH 查找。跨环境运行可设置 `SP
 python scripts/run_splicefate.py --check
 python scripts/run_splicefate.py
 
-# 选择其他数据配置
-python scripts/run_splicefate.py --config configs/nemo_p21_v0.3.yaml
+# 使用 NEMO P21 多谱系配置
+python scripts/run_splicefate.py --config configs/nemo_p21_v2.yaml
 ```
 
 所有运行参数写入 YAML。相对路径以配置中的 `project_root` 为基准。
@@ -43,7 +43,7 @@ input:
   velocity_times: null
   intron_counts: data/processed/GSE295932_Nontarget_stimulated_hg38_cluster/regions
 assembly: hg38
-output: runs/GSE295932_stimulated_v1_full
+output: runs/GSE295932_stimulated_v2_binned_allwt
 runtime:
   python_binary: python
   threads: 24
@@ -62,7 +62,9 @@ simulation:
   strengths: [0.0, 0.5, 1.0]
 ```
 
-以上展示主要运行字段，完整配置见 [人 Jurkat 配置](configs/gse295932_stimulated_hg38.yaml)和[小鼠配置](configs/nemo_p21_v0.3.yaml)。
+人 Jurkat 示例使用刺激态 WT，完整参数见 [GSE295932 刺激态配置](configs/gse295932_stimulated_hg38.yaml)。
+
+NEMO P21 v2 使用 `clustering.cluster_key: cell_type` 按细胞类型划分多谱系轨迹上下文，启用稀疏 KNN 边上的 `composition` 校准，并配置固定高斯核分箱、全 WT 惩罚筛选、因子聚类和去混淆的全量参数。见 [NEMO P21 v2 配置](configs/nemo_p21_v2.yaml)。
 
 - `execution.stages`：按顺序执行 prepare、fit、simulate。复用已拟合结果时设为 `[simulate]`。
 - `execution.event_limit`：`null` 拟合全部合格候选事件；正整数限制拟合事件数。
@@ -146,35 +148,65 @@ NEMO P21 转换产物包括 35,317 个细胞、31,053 个基因、3,000 HVG、14
 
 ## 模型流程
 
-1. **表达参考**：完整 G 文库归一化到 CP100000/log1p，使用固定 Seurat v3 HVG 建立 PCA 和邻接图。Leiden 为可选步骤；关闭时使用 global 上下文，保留显式条件和连通分量边界。
-2. **CytoTRACE→DPT**：每个上下文使用完整基因计数运行官方 CytoTRACE 0.3.1，最高有效分细胞作为起点；已知多阶段时在最早阶段内选择。评分同分按 cell ID 排序。
-3. **S 局部校准**：DPT 为初始轴，以可靠 E/I 相位或剪接组成约束做局部小幅修正。全部事件使用同一份时间；缺少 S 校准输入时使用原 DPT。
-4. **候选关系**：从同物种 motif、CLIP、PPI 与复合体生成直接及伙伴介导的事件候选，并保存证据来源。
-5. **先学习网络、再筛选输入**：对全部有先验证据的候选 RBP–事件关系逐条拟合条件 DM 响应，包含 RBP 总表达及可用的自身局部组成。完整单关系网络保存后，按袋外拟合增益、袋外响应稳定性及响应变化幅度综合评分，为每个事件选择最多 5 个因子，再联合拟合阶段、批次、轨迹背景、总表达、交互与组成项。
-6. **虚拟扰动**：在表达原单位上乘以 `(1-q)`，转换回 log1p 后计算相对 WT 的响应差分。联合干预同时求值。
-7. **组成级联**：预测改变 RBP 自身剪接状态后，同步更新其组成输入，再由冻结的响应模型计算下一轮。
-8. **结构输出**：将最终事件响应约束到实际观测链的概率 simplex，记录组成、保留结构比例及优化状态。
+1. **表达参考**。完整 G 文库归一化到 CP100000/log1p，使用固定 Seurat v3 HVG 建立 PCA 和邻接图。轨迹可复用 `cell_type` 等已有标签，也可计算 Leiden。关闭聚类时使用 global 上下文，保留显式条件和连通分量边界。
+2. **CytoTRACE→DPT**。每个上下文使用完整基因计数运行官方 CytoTRACE 0.3.1，从最早阶段选取最高有效分作为起点，同分按 cell ID 排序。单个上下文打分失败时保留细胞、记录失败审计，并继续处理其他上下文。官方源码和 R 运行依赖须通过预检。
+3. **S 局部校准**。以 DPT 为初始轴，用可靠 E/I 相位或剪接组成约束做局部修正。全部事件共用一份时间，校准所需证据不足时沿用 DPT 值。
+4. **固定高斯核分箱**。在 `branch × stage × batch` 分区内沿校准时间布置固定核，聚合 WT 表达和事件分支计数。分箱同时通过局部支持细胞数与 Kish 有效样本量（ESS）门槛；混合交互模型另检查去重后的细胞 ESS 和核重叠下的有效拟合行数。
+5. **单关系学习与筛选**。由同物种 motif、CLIP、PPI 与复合体构建候选，逐条拟合包含 RBP 总表达及可用局部组成的条件 DM 响应。默认 `all_wt_penalized` 按全 WT 部分 R²、复杂度惩罚后的拟合增益和响应幅度筛选，并启用 `sparse_scaling`。
+6. **因子聚类与混合模型**。`all_passing_singles_hybrid` 保留过门槛的单因子模型，按状态残差相关性聚类，并为通过支持与拟合门槛的因子组合加入交互响应。联合筛选、拟合与扰动预测共用准备阶段的分箱。
+7. **虚拟扰动与组成级联**。在表达原单位上乘以 `(1-q)`，转换回 log1p 后计算相对 WT 的响应差分。联合干预同时求值。每轮同步更新 RBP 自身局部剪接组成，并由冻结的响应模型计算下一轮。
+8. **结构输出**。将最终事件响应约束到实际观测链的概率 simplex，记录组成、保留结构比例及优化状态。
 
 输出重点为事件分支概率变化、剪接链使用比例变化和 WT 学习的组成响应系数。独立扰动评价通过匹配目标、剂量、事件、条件和分支进行。
 
 ```yaml
+binning:
+  enabled: true
+  mode: fixed_gaussian
+  n_bins: 50
+  min_cells_per_bin: 10
+  overlap_factor: 2.0
+  min_support_cells: 5
 model:
-  max_factors: 5
+  selection_mode: all_passing_singles_hybrid
   network_selection:
     method: all_single_relations_then_weighted_quality
-    min_response_score: 0.0
-    min_oob_fit_gain: 0.0
-    min_positive_gain_fraction: 0.6
-    min_stability: 0.3
-    bootstrap_repeats: 10
-    bootstrap_seed: 42
+    screening_mode: all_wt_penalized
+    min_partial_r2: 0.05
+    min_penalized_fit_gain: 0.0
+    bootstrap_repeats: 0
     weights:
-      fit_gain: 0.45
-      stability: 0.45
-      response: 0.10
+      fit_gain: 0.8
+      stability: 0.0
+      response: 0.2
+    sparse_scaling:
+      enabled: true
+      reference_active_fraction: 0.25
+      exponent: 0.5
+      min_scale: 0.35
+      dof_floor_coef: 0.5
+      scale_selection_score: true
+  factor_clustering:
+    enabled: true
+    correlation_threshold: 0.6
+    weighting_mode: redundancy_discount
+    deconfounding:
+      enabled: true
+      top_cluster_conditioning: true
+      within_partition_guard: true
+      temporal_lag_audit: true
+      temporal_reverse_penalty: 0.0
 ```
 
-`max_factors` 限制最终联合模型的输入数。完整单关系学习覆盖所有候选，沿用 CausalBridge 的“单关系学习→评分→组合拟合”顺序。默认袋外拟合增益与稳定性各占 45%，响应变化幅度占 10%；权重用于三项评分归一化加权。网络筛选的 `bootstrap_repeats` 控制 WT 内重采样拟合，`execution.bootstrap` 单独控制最终扰动区间。全部 WT 细胞用于最终拟合；网络筛选每次在重采样袋内拟合、袋外评估。未达质量门槛的事件允许少于 5 个输入。完整定义及保存格式见[网络学习说明](docs/REGULATORY_NETWORK_LEARNING_20261121.md)。
+`sparse_scaling` 根据因子在事件观测细胞中的表达活跃比例降低部分 R² 门槛，并按有效行数设置自由度下限。`regulatory_network.tsv.gz` 保存 `factor_active_fraction`、`effective_rows` 和实际门槛 `effective_min_partial_r2`。`cell_oob` 可配置袋内拟合与袋外评估，`execution.bootstrap` 单独控制最终扰动区间。
+
+因子簇的 WT 混合权重 `module_weight` 归一化后用于组合基线预测。扰动归因权重 `perturbation_weight` 用于汇总扰动响应，由 `redundancy_discount` 按簇间残差相关的平方折扣，并经三层去混淆细化。
+
+1. **顶簇条件保留率**。对其余簇估计控制顶簇后保留的斜率比例，条件数和边际斜率达到要求时以保留率限制归因权重。
+2. **跨分区 Simpson 冲突门控**。当全局相关方向与多个 `branch × stage × batch` 分区内的加权方向相反且达到门槛时，降低归因权重。
+3. **分区内时间滞后方向审计**。沿区内伪时间比较因子领先响应和响应领先因子的滞后相关，默认记录方向与差值，配置 `temporal_reverse_penalty` 后可对反向信号应用折扣。
+
+单关系拟合用 `spawn` 启动多进程，`SharedMemory` 共享只读数值输入，主进程按事件事务写入网络数据库。模型数据库与预测数组先在暂存目录写入和验证，再在文件锁保护下原子发布，发布失败时恢复旧文件。
 
 ## 异构体组成和多轮传播
 
@@ -207,7 +239,9 @@ model:
 
 GSE295932 的 E/I 区域计数由 `scripts/quantify_gse295932_regions.py` 从作者原始结构表的整数 `cluster` 列量化，保存在当前转换目录的 `regions/`。E 为覆盖外显子区域的簇数，I 为连续比对块覆盖严格内含子区域的簇数，同一簇可同时贡献 E 和 I。计数定义、覆盖统计及校准检查见 [E/I 区域量化记录](docs/GSE295932_REGION_QUANTIFICATION_20261124.md)。
 
-刺激态主配置已将 `input.intron_counts` 指向 `data/processed/GSE295932_Nontarget_stimulated_hg38_cluster/regions`，启用 `intron_phase` 校准。原合并配置保留。NEMO 的独立 E/I 矩阵尚未量化。AllInfo 的 intron chain 是已切除的缺口，区域计数读取比对块覆盖。`intron_counts: null` 时使用 CytoTRACE 定向的 G-only DPT。
+刺激态主配置将 `input.intron_counts` 指向 `data/processed/GSE295932_Nontarget_stimulated_hg38_cluster/regions`，启用 `intron_phase` 校准。AllInfo 的 intron chain 表示已切除的缺口，E/I 区域计数依据比对块覆盖。
+
+NEMO P21 v2 默认使用 `composition`。剪接组成距离和可靠性仅在 G 的稀疏 KNN 图边上计算，并由两端共同观测到的事件约束局部 DPT 修正。该路径直接使用事件分支计数，`input.intron_counts` 可设为 `null`，省去 N×N 稠密距离与可靠性矩阵。`hybrid` 可再引入已量化的 E/I 相位证据。
 
 可选完整动力学比较接口 `splicefate.velocity` 使用经分类核验的 gene-level spliced/unspliced 整数层，输出 `cell`、`latent_time`、`qc_pass`；路径写入 `input.velocity_times`。
 
@@ -234,11 +268,11 @@ python scripts/finish_mouse_protein_dimensions.py
 | `launch_config.resolved.yaml`、`runtime.json` | 运行参数与线程信息 |
 | `provenance.json` | 输入、代码和准备产物校验值 |
 | `cells.tsv`、`trajectory_diagnostics.json` | 细胞元数据、CytoTRACE、起点与 DPT/GS 时间 |
-| `prepared_arrays.npz` | 全事件共享的一维时间、PCA 和因子输入 |
+| `prepared_arrays.npz`、`binning_diagnostics.json` | 全事件共享时间、PCA、因子输入、固定核及分箱支持审计 |
 | `priors_meta.json`、`priors.duckdb` | 因子轴、局部组成状态、规范化锚点与伙伴证据 |
 | `models.duckdb`、`model_arrays.npz`、`fit_summary.json` | 联合模型、内存映射预测／支持数组与统计 |
 | `structures_meta.json`、`structure_counts.npz` | 剪接链映射与稀疏计数 |
-| `regulatory_network.duckdb` | 全部单关系的拟合曲线、证据、拟合增益、重采样稳定性、综合得分及筛选结果 |
+| `regulatory_network.duckdb` | 全部单关系的拟合曲线、证据、全 WT 或袋外拟合指标、综合得分及筛选结果 |
 | `regulatory_network.tsv.gz`、`regulatory_network.summary.json` | 完整关系表与网络统计 |
 | `isoform_response_weights.tsv` | 上游组成对下游事件的响应系数及联合支持 |
 | `all_event_status.tsv`、`fit_diagnostics.tsv` | 事件计数、拟合与支持诊断 |
@@ -258,10 +292,10 @@ python scripts/finish_mouse_protein_dimensions.py
 
 ```bash
 splicefate evaluate \
-  --prediction runs/GSE295932_stimulated_v1_full/simulations/RBFOX2_q1/event_stage_summary.tsv \
+  --prediction runs/GSE295932_stimulated_v2_binned_allwt/simulations/RBFOX2_q1/event_stage_summary.tsv \
   --truth data/processed/GSE295932_Nontarget_stimulated_hg38_cluster/external_KO_truth/ko_truth.tsv \
   --metric delta_probability_molecule_weighted \
-  --output runs/GSE295932_stimulated_v1_full/RBFOX2_metrics.json
+  --output runs/GSE295932_stimulated_v2_binned_allwt/RBFOX2_metrics.json
 ```
 
 可选指标还有 `delta_probability_observed_cells`、`delta_probability_all_cells`。真实 KO 投影使用相同条件的官方 barcode 标签及固定 WT 锚点／分支；BUB3 和 VIM 分别输出覆盖及阴性对照审计。

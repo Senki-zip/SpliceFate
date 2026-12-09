@@ -15,18 +15,37 @@ from .io import dump,digest
 
 def validate_velocity_input(a):
     if not a.obs_names.is_unique or not a.var_names.is_unique:raise ValueError('Unique cell/gene axes required')
+    if not len(a.var_names):raise ValueError('Velocity input requires a nonempty gene axis')
     qc=a.uns.get('velocity_input_qc',{})
     validated=qc.get('classification_validated')
     if not isinstance(validated,(bool,np.bool_)) or not bool(validated) or qc.get('unit')!='umi':
         raise ValueError('velocity_input_qc requires classification_validated=true and unit=umi; IR/branch counts are not precursor evidence')
-    for key in ['assembly','annotation_source','quantification_method','precursor_definition','mature_definition']:
+    assembly=str(qc.get('assembly') or '').strip().lower()
+    if not assembly:raise ValueError('Missing velocity quantification provenance: assembly')
+    for key in ['annotation_source','quantification_method','precursor_definition','mature_definition']:
         if not qc.get(key):raise ValueError('Missing velocity quantification provenance: '+key)
     for layer in ['spliced','unspliced']:
         if layer not in a.layers:raise ValueError('Both genuine spliced/unspliced gene layers required')
         x=a.layers[layer];values=x.data if sparse.issparse(x) else np.asarray(x)
         if np.any(~np.isfinite(values)) or np.any(values<0) or np.any(values!=np.floor(values)):
             raise ValueError('Raw nonnegative integer UMI layers required')
-    if not all(str(g).startswith('ENSMUSG') for g in a.var_names):raise ValueError('Mouse stable gene IDs required')
+    prefixes={'hg38':('ENSG',),'mm10':('ENSMUSG',)}.get(assembly,('ENSG','ENSMUSG'))
+    if not all(str(g).startswith(prefixes) for g in a.var_names):
+        raise ValueError(f'Stable Ensembl gene IDs for {assembly} must start with {" or ".join(prefixes)}')
+
+
+def _select_velocity_root(frame,ix):
+    """Return the root position in the branch subset indexed by ix."""
+    branch=frame.iloc[ix]
+    stages=pd.to_numeric(branch.stage_order).to_numpy()
+    score_order=np.full(len(branch),np.inf)
+    if {'cytotrace_score','cytotrace_qc'} <= set(branch.columns):
+        scores=pd.to_numeric(branch.cytotrace_score,errors='coerce').to_numpy(dtype=float,na_value=np.nan)
+        qc=branch.cytotrace_qc
+        passed=qc.eq(True)|qc.astype(str).str.strip().str.lower().eq('true')
+        valid=passed.to_numpy(dtype=bool,na_value=False)&np.isfinite(scores)
+        score_order[valid]=-scores[valid]
+    return int(np.lexsort((branch.cell.astype(str).to_numpy(),score_order,stages))[0])
 
 
 def main():
@@ -38,7 +57,7 @@ def main():
     import scanpy as sc
     import scvelo as scv
     a=ad.read_h5ad(args.h5ad);validate_velocity_input(a)
-    root=Path(args.prepared);frame=pd.read_csv(root/'cells.tsv',sep='\t');pcs=np.load(root/'prepared_arrays.npz')['pcs']
+    root=Path(args.prepared);frame=pd.read_csv(root/'cells.tsv',sep='\t',dtype={'cell':str,'branch':str});pcs=np.load(root/'prepared_arrays.npz')['pcs']
     if set(a.obs_names)!=set(frame.cell):raise ValueError('Velocity and prepared WT cell sets differ')
     a=a[frame.cell].copy();result=pd.DataFrame({'cell':frame.cell,'branch':frame.branch});audit=[]
     result['latent_time']=np.nan
@@ -55,7 +74,6 @@ def main():
             sub.layers[layer]=sparse.csr_matrix(sub.layers[layer]).multiply((1e4/denom)[:,None]).tocsr()
         sub.X=sub.layers['spliced'].copy();sub.obsm['X_pca']=pcs[ix]
         sc.pp.neighbors(sub,n_neighbors=min(20,len(ix)-1),use_rep='X_pca',random_state=42)
-        earliest=np.argmin(pd.to_numeric(frame.stage_order.iloc[ix]).to_numpy());sub.uns['known_root']=int(earliest)
         # Explicit use_raw avoids pp.moments and neighbor-replaced molecular inputs.
         try:
             scv.tl.recover_dynamics(sub,var_names='all',use_raw=True,fit_connected_states=False,n_jobs=1)
@@ -66,6 +84,8 @@ def main():
             scv.tl.velocity(sub,mode='dynamical',use_raw=True,min_r2=None,min_likelihood=.1)
             if int(sub.var['velocity_genes'].sum())<args.min_genes:raise ValueError('Insufficient selected velocity genes')
             scv.tl.velocity_graph(sub,xkey='spliced',approx=False,n_jobs=1)
+            # scVelo resolves an .uns root_key as a zero-based row position in sub.
+            sub.uns['known_root']=_select_velocity_root(frame,ix)
             scv.tl.latent_time(sub,root_key='known_root',min_likelihood=.1)
             values=sub.obs['latent_time'].to_numpy(float)
             if not np.isfinite(values).all():raise ValueError('Nonfinite latent time')

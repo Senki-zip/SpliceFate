@@ -24,7 +24,7 @@ def load_intron_counts(directory,cells,assembly):
     if meta.get('classification_validated') is not True:raise ValueError('Intron/exon region quantification needs validation metadata')
     if meta['count_unit'] not in ['umi_molecules','umi_region_incidence']:
         raise ValueError('Expected UMI molecules or explicit molecule-region incidence counts')
-    celltable=pd.read_csv(root/'cells.tsv',sep='\t')
+    celltable=pd.read_csv(root/'cells.tsv',sep='\t',dtype={'cell':str})
     genes=pd.read_csv(root/'genes.tsv',sep='\t',dtype=str)
     if celltable.cell.duplicated().any() or genes.gene.duplicated().any():raise ValueError('Duplicate intron-count identities')
     if set(celltable.cell)!=set(cells):raise ValueError('Intron counts must cover the same WT cell set')
@@ -43,6 +43,15 @@ def load_intron_counts(directory,cells,assembly):
             'denominator':denom,'provenance':meta}
 
 
+def _phase_column(counts,j):
+    if not sparse.issparse(counts):
+        return np.asarray(counts[:,j],dtype=float)
+    start,stop=counts.indptr[j:j+2]
+    column=np.zeros(counts.shape[0],dtype=float)
+    column[counts.indices[start:stop]]=counts.data[start:stop]
+    return column
+
+
 def phase_directions(E,I,denominator,config):
     """Per-gene balanced residual, without cell smoothing or missing-value filling.
 
@@ -53,17 +62,27 @@ def phase_directions(E,I,denominator,config):
     if E.shape!=I.shape:raise ValueError('Phase count matrices must have the same axes')
     denominator=np.asarray(denominator,float)
     if len(denominator)!=E.shape[0] or np.any(denominator<=0):raise ValueError('Invalid phase denominator')
-    E=E.toarray().astype(float) if sparse.issparse(E) else np.asarray(E,float)
-    I=I.toarray().astype(float) if sparse.issparse(I) else np.asarray(I,float)
-    en=E/denominator[:,None];intr=I/denominator[:,None]
-    state=np.zeros_like(en);direction=np.zeros_like(en);weight=np.zeros_like(en)
+    matrices=[]
+    for counts in (E,I):
+        if sparse.issparse(counts):
+            counts=counts.tocsc()
+            if not counts.has_canonical_format:
+                counts=counts.copy()
+                counts.sum_duplicates()
+        else:
+            counts=np.asarray(counts)
+        matrices.append(counts)
+    E,I=matrices
+    state=np.zeros(E.shape,dtype=float);direction=np.zeros_like(state);weight=np.zeros_like(state)
     fits=[]
     for j in range(E.shape[1]):
-        observed=(E[:,j]>0)&(I[:,j]>0)
-        report={'gene_index':j,'joint_observed_cells':int(observed.sum())}
-        if observed.sum()<config['min_gene_cells'] or E[:,j].sum()<config['min_region_counts'] or I[:,j].sum()<config['min_region_counts']:
+        e_col=_phase_column(E,j);i_col=_phase_column(I,j)
+        observed=(e_col>0)&(i_col>0)
+        n_observed=int(observed.sum())
+        report={'gene_index':j,'joint_observed_cells':n_observed}
+        if n_observed<config['min_gene_cells'] or e_col.sum()<config['min_region_counts'] or i_col.sum()<config['min_region_counts']:
             fits.append({**report,'status':'insufficient_region_support'});continue
-        x=en[:,j];y=intr[:,j]
+        x=e_col/denominator;y=i_col/denominator
         magnitude=x+y;cut=np.quantile(magnitude[observed],config['reference_quantile'])
         reference=observed&(magnitude>=cut)
         if reference.sum()<3:fits.append({**report,'status':'insufficient_reference_cells'});continue
@@ -78,16 +97,26 @@ def phase_directions(E,I,denominator,config):
         if rscale<=1e-12:fits.append({**report,'status':'no_phase_deviation','slope':slope});continue
         # Scaling gives every gene a comparable exon-state and phase direction.
         state[:,j]=x/scale;direction[:,j]=residual/(slope*scale)
-        count=np.minimum(E[:,j],I[:,j])
+        count=np.minimum(e_col,i_col)
         weight[:,j]=np.where(observed,count/(count+config['count_shrinkage']),0)
         fits.append({**report,'status':'ok','slope':slope,'reference_cells':int(reference.sum()),
                      'reference_error':reference_error,'residual_sd':rscale})
     return state,direction,weight,fits
 
 
+def _canonical_positive_graph(graph):
+    graph=sparse.csr_matrix(graph)
+    if not graph.has_canonical_format or not np.all(graph.data>0):
+        graph=graph.copy()
+        graph.sum_duplicates()
+        graph.data[~(graph.data>0)]=0
+        graph.eliminate_zeros()
+    return graph
+
+
 def phase_edge_scores(state,direction,weight,graph,config):
     """Compare each observed intron excess with changes to candidate G neighbors."""
-    graph=sparse.csr_matrix(graph);coo=graph.tocoo();values=[];reliabilities=[]
+    graph=_canonical_positive_graph(graph);coo=graph.tocoo(copy=False);values=[];reliabilities=[]
     for i,j in zip(coo.row,coo.col):
         w=np.minimum(weight[i],weight[j]);valid=w>0
         number=int(valid.sum())
@@ -113,7 +142,8 @@ def local_order_correction(base,graph,scores,reliability,weight,stage):
     base=np.asarray(base,float);stage=np.asarray(stage)
     result=base.copy();n=len(base)
     if weight==0:return result,{'supported_cells':0,'changed_cells':0}
-    edges=sparse.csr_matrix(graph).tocoo()
+    edges=_canonical_positive_graph(graph).tocoo(copy=False)
+    if not edges.nnz:return result,{'supported_cells':0,'changed_cells':0}
     score=scores[edges.row,edges.col].A1;rel=reliability[edges.row,edges.col].A1
     keep=(rel>0)&np.isfinite(score)&(np.abs(score)>1e-12)&(edges.row!=edges.col)&(stage[edges.row]==stage[edges.col])
     src,dst=edges.row[keep],edges.col[keep];score=score[keep];rel=rel[keep]
@@ -130,9 +160,11 @@ def local_order_correction(base,graph,scores,reliability,weight,stage):
     W=sparse.diags(weight*rel)
     delta=spsolve(sparse.eye(len(free),format='csr')+B.T@W@B,B.T@(weight*rel*request))
     delta=np.clip(delta,-weight*scale,weight*scale)
-    for j,d in zip(free,delta):
-        lo=base[stage==stage[j]].min();hi=base[stage==stage[j]].max()
-        result[j]=np.clip(base[j]+d,lo,hi)
+    stage_ix,levels=pd.factorize(stage,sort=False,use_na_sentinel=False)
+    lo=np.full(len(levels),np.inf);hi=np.full(len(levels),-np.inf)
+    np.minimum.at(lo,stage_ix,base)
+    np.maximum.at(hi,stage_ix,base)
+    result[free]=np.clip(base[free]+delta,lo[stage_ix[free]],hi[stage_ix[free]])
     return result,{'supported_cells':int(len(supported)),'changed_cells':int(np.count_nonzero(result!=base)),
                    'unchanged_unsupported_cells':int(n-len(supported)),'local_DPT_gap_scale':scale,
                    'max_absolute_correction':float(np.max(np.abs(result-base))),'root_fixed':True}

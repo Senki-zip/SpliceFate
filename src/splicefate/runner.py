@@ -21,8 +21,14 @@ def launch_settings(path):
     threads=runtime.get('threads',4)
     if isinstance(threads,bool) or not isinstance(threads,int) or threads<1:
         raise ValueError('runtime.threads must be a positive integer')
-    binary=os.environ.get('SPLICEFATE_PYTHON',runtime.get('python_binary',sys.executable))
-    if '/' in binary:binary=str((root/Path(binary).expanduser()).resolve())
+    binary=os.environ.get('SPLICEFATE_PYTHON')
+    configured=runtime.get('python_binary')
+    if binary is None and configured in (None,'python'):
+        binary=sys.executable or 'python'
+    else:
+        binary=configured if binary is None else binary
+        if os.sep in binary or (os.altsep and os.altsep in binary):
+            binary=str((root/Path(binary).expanduser()).resolve())
     executable=shutil.which(binary)
     if not executable:raise ValueError('Python interpreter not found: '+binary)
     env=os.environ.copy()
@@ -78,10 +84,11 @@ def execution_plan(c):
 
 def model_configuration(c):
     """Execution choices do not change the frozen model's identity."""
-    result=copy.deepcopy(c)
-    result.pop('execution',None);result.pop('runtime',None)
-    result['simulation'].pop('target_sets',None)
-    result['simulation'].pop('strengths',None)
+    result=copy.deepcopy({k:v for k,v in c.items()
+                          if k not in ('execution','runtime','_config_path','_runtime_threads')})
+    simulation=result.get('simulation',{})
+    simulation.pop('target_sets',None)
+    simulation.pop('strengths',None)
     return result
 
 
@@ -97,17 +104,17 @@ def preflight(c,plan):
         raise FileExistsError('Prepared output already exists. Use a new output directory, or execution.stages: [simulate] / [fit, simulate]')
     if 'prepare' not in plan['stages'] and not (root/'provenance.json').is_file():
         raise FileNotFoundError('No prepared model at '+str(root))
-    if 'simulate' in plan['stages'] and 'fit' not in plan['stages'] and not (root/'fit_summary.json').is_file():
-        raise FileNotFoundError('No fitted model at '+str(root))
-    if 'fit' not in plan['stages'] and 'prepare' not in plan['stages']:
+    if 'prepare' not in plan['stages']:
         from .cli import check_prepared
         check_prepared(c)
+    if 'simulate' in plan['stages'] and 'fit' not in plan['stages'] and not (root/'fit_summary.json').is_file():
+        raise FileNotFoundError('No fitted model at '+str(root))
 
 
 def run_pipeline(c,plan,launch_config=None,runtime_info=None):
     import fcntl
     from .io import dump
-    from .cli import prepare,fit,simulate_run
+    from .cli import prepare,fit,simulate_run,_verified_configuration
     root=Path(c['output']);root.mkdir(parents=True,exist_ok=True)
     with (root/'.pipeline.lock').open('w') as guard:
         fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -118,18 +125,22 @@ def run_pipeline(c,plan,launch_config=None,runtime_info=None):
         if runtime_info is not None:dump(root/'runtime.json',runtime_info)
         log=logging.getLogger('splicefate')
         handler=logging.FileHandler(root/'pipeline.log')
-        handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
-        log.addHandler(handler);log.setLevel(logging.INFO)
         state={'status':'running','started_at':time.strftime('%Y-%m-%dT%H:%M:%S%z'),
                'pid':os.getpid(),'python_binary':sys.executable,'plan':plan,
                'completed_stages':[],'completed_simulations':[]}
-        dump(root/'run_status.json',state)
-        dump(root/'execution_plan.json',plan)
+        verified=None
         try:
+            handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
+            log.addHandler(handler);log.setLevel(logging.INFO)
+            if 'prepare' not in plan['stages']:verified=_verified_configuration.set(c)
+            dump(root/'run_status.json',state)
+            dump(root/'execution_plan.json',plan)
             for stage in plan['stages']:
                 state['current_stage']=stage;dump(root/'run_status.json',state)
                 log.info('Starting stage: %s',stage)
-                if stage=='prepare':prepare(c)
+                if stage=='prepare':
+                    prepare(c)
+                    verified=_verified_configuration.set(c)
                 elif stage=='fit':fit(c,plan['event_limit'])
                 else:
                     for job in plan['simulations']:
@@ -140,11 +151,15 @@ def run_pipeline(c,plan,launch_config=None,runtime_info=None):
                 state['completed_stages'].append(stage)
             state.update(status='complete',current_stage=None,current_simulation=None,
                          finished_at=time.strftime('%Y-%m-%dT%H:%M:%S%z'))
+            dump(root/'run_status.json',state)
         except BaseException as exc:
             state.update(status='failed',error=str(exc),finished_at=time.strftime('%Y-%m-%dT%H:%M:%S%z'))
-            log.exception('Pipeline failed');raise
+            log.exception('Pipeline failed')
+            try:dump(root/'run_status.json',state)
+            except Exception:log.exception('Could not save pipeline failure status')
+            raise
         finally:
-            dump(root/'run_status.json',state)
+            if verified is not None:_verified_configuration.reset(verified)
             log.removeHandler(handler);handler.close()
         return state
 
@@ -167,9 +182,10 @@ def main():
     import scanpy as sc
     c=configuration(path);plan=execution_plan(c)
     threads=int(c.get('runtime',{}).get('threads',4));sc.settings.n_jobs=threads
-    model=model_configuration(c);model['_runtime_threads']=threads;preflight(model,plan)
+    model=model_configuration(c);model['_runtime_threads']=threads
     info={'configured_threads':threads,'numba_threads':get_num_threads(),
           'native_threadpools':threadpool_info(),'python_binary':sys.executable}
+    if args.check:preflight(model,plan)
     print(json.dumps({'config':str(path),'runtime':info,'plan':plan},indent=2),flush=True)
     if args.check:return 0
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')

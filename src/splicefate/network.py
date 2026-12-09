@@ -1,20 +1,27 @@
 """Learn all prior-supported WT single relations before selecting joint inputs."""
 from __future__ import annotations
 
-import json
+import atexit
+import errno
 import hashlib
+import json
 import logging
+import multiprocessing as mp
 import os
-from concurrent.futures import ProcessPoolExecutor
+import pickle
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
+from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 from typing import NamedTuple
 
 import duckdb
 import numpy as np
+from scipy import sparse
 from scipy.special import softmax, gammaln
 
-from .binning import CellSupport, cell_bootstrap_bin_views, settings as binning_settings
+from .binning import ARRAY_NAMES, BinPlan, CellSupport, cell_bootstrap_bin_views, settings as binning_settings
 from .composition import build_composition_view, pooled_composition
 
 
@@ -475,18 +482,106 @@ def relation_quality_binned(model,counts,X,frame,times,c,draws,composition,cache
 _WORKER={}
 
 
+@contextmanager
+def _shared_event_payload(payload):
+    with ExitStack() as segments:
+        def share(array):
+            value=np.asarray(array)
+            if value.dtype.hasobject:
+                raise TypeError('Network shared arrays must have a numeric or boolean dtype')
+            segment=SharedMemory(create=True,size=max(1,value.nbytes))
+            segments.callback(segment.unlink)
+            segments.callback(segment.close)
+            # On POSIX, reserve backing space before touching pages that could SIGBUS.
+            if hasattr(os,'posix_fallocate') and getattr(segment,'_fd',-1)>=0:
+                try:os.posix_fallocate(segment._fd,0,segment.size)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOSYS,errno.EOPNOTSUPP):raise
+            np.copyto(np.ndarray(value.shape,dtype=value.dtype,buffer=segment.buf),value)
+            return segment.name,value.shape,value.dtype
+
+        data=payload['data']
+        C=data['C'].tocsc()
+        shared=dict(payload,data={
+            'C':(C.shape,share(C.data),share(C.indices),share(C.indptr)),
+            'offsets':share(data['offsets']),
+            'events':[{'event':ev['event'],'gene':ev['gene']} for ev in data['events']],
+        },X=share(payload['X']))
+        shared['prior']={key:payload['prior'][key] for key in ('events','factor_ids','composition_features')
+                         if key in payload['prior']}
+        if payload['X_cell_factors'] is not None:
+            shared['X_cell_factors']=share(payload['X_cell_factors'])
+        plan=payload['bin_plan']
+        if plan is None:
+            shared['times']=share(payload['times'])
+        else:
+            shared['bin_plan']=(tuple(share(getattr(plan,name)) for name in ARRAY_NAMES),plan.bin_frame)
+            shared['frame']=shared['times']=None
+        if payload['bin_views'] is not None:
+            # The worker consumes the draw arrays. Training pools stay in the parent.
+            shared['bin_views']=[tuple(share(array) for array in view[:-1]) for view in payload['bin_views']]
+        yield shared
+
+
+def _close_worker(segments):
+    _WORKER.clear()
+    segments.close()
+
+
 def _init_worker(payload):
     for name in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','NUMBA_NUM_THREADS'):
         os.environ[name]='1'
     from threadpoolctl import threadpool_limits
     from numba import set_num_threads
     threadpool_limits(1);set_num_threads(1)
-    _WORKER.update(payload)
+    with ExitStack() as segments:
+        def attach(descriptor):
+            name,shape,dtype=descriptor
+            segment=SharedMemory(name=name)
+            segments.callback(segment.close)
+            array=np.ndarray(shape,dtype=dtype,buffer=segment.buf)
+            array.setflags(write=False)
+            return array
+
+        data=payload['data']
+        shape,values,indices,indptr=data['C']
+        C=sparse.csc_matrix(shape,dtype=values[2])
+        # Assign the views directly so SciPy cannot copy or downcast shared indices.
+        C.data,C.indices,C.indptr=attach(values),attach(indices),attach(indptr)
+        data['C']=C
+        data['offsets']=attach(data['offsets'])
+        payload['X']=attach(payload['X'])
+        if payload['X_cell_factors'] is not None:
+            payload['X_cell_factors']=attach(payload['X_cell_factors'])
+        if payload['bin_plan'] is None:
+            payload['times']=attach(payload['times'])
+        else:
+            arrays,frame=payload['bin_plan']
+            payload['bin_plan']=BinPlan(*(attach(array) for array in arrays),frame)
+        if payload['bin_views'] is not None:
+            payload['bin_views']=[BinBootstrapDraw(*(attach(array) for array in draw),pooled={})
+                                  for draw in payload['bin_views']]
+        _WORKER.update(payload)
+        atexit.register(_close_worker,segments.pop_all())
 
 
 def _event_worker(e):
-    from .model import fit_event,logits
-    return event_relations(e,**_WORKER,fit_single=fit_event,predict_logits=logits)
+    return event_relations(e,**_WORKER)
+
+
+def _parallel_events(executor,pending,workers):
+    """Bound pending buffers so a slow event cannot retain the whole network."""
+    iterator=iter(pending)
+    active=set()
+    for event in iterator:
+        active.add(executor.submit(_event_worker,event))
+        if len(active)>=2*workers:break
+    while active:
+        done,active=wait(active,return_when=FIRST_COMPLETED)
+        for future in done:
+            yield future.result()
+            event=next(iterator,None)
+            if event is not None:active.add(executor.submit(_event_worker,event))
 
 
 def event_relations(e,data,frame,times,prior,X,c,fit_single,predict_logits,bin_plan=None,bin_views=None,
@@ -562,7 +657,8 @@ def event_relations(e,data,frame,times,prior,X,c,fit_single,predict_logits,bin_p
 def network_fingerprint(data,frame,times,prior,X,c,event_ids,bin_arrays=(),*,bin_frame=None):
     from .io import digest
     from .model import cluster_settings, nuisance_covariates
-    config={k:v for k,v in c.items() if k not in ('runtime','execution','_config_path','_runtime_threads')}
+    from .runner import model_configuration
+    config=model_configuration(c)
     if isinstance(config.get('model'),dict):
         model_cfg=config['model'].copy()
         model_config={'model':model_cfg}
@@ -575,7 +671,7 @@ def network_fingerprint(data,frame,times,prior,X,c,event_ids,bin_arrays=(),*,bin
     if bin_frame is not None:
         h.update(bin_frame.to_csv(index=False).encode())
     for a in (X,times,data['C'].data,data['C'].indices,data['C'].indptr,data['offsets'],*bin_arrays):
-        v=np.ascontiguousarray(a);h.update(str(v.shape).encode());h.update(str(v.dtype).encode());h.update(v.tobytes())
+        v=np.ascontiguousarray(a);h.update(str(v.shape).encode());h.update(str(v.dtype).encode());h.update(v)
     h.update(frame.to_csv(index=False).encode());h.update(json.dumps(data['events'],sort_keys=True).encode())
     meta={k:v for k,v in prior.items() if k!='events'}
     h.update(json.dumps(meta,sort_keys=True,default=lambda v:v.tolist() if isinstance(v,np.ndarray) else str(v)).encode())
@@ -587,6 +683,12 @@ def network_fingerprint(data,frame,times,prior,X,c,event_ids,bin_arrays=(),*,bin
 def learn_network(data,frame,times,prior,X,c,fit_single,predict_logits,path=None,event_limit=None,
                   *,bin_plan=None,X_cell_factors=None,return_bin_views=False):
     """Main process owns the DB; each committed event is an atomic resume unit."""
+    workers=c.get('_runtime_threads',1)
+    if workers>1:
+        try:pickle.dumps((fit_single,predict_logits))
+        except Exception as exc:
+            LOG.warning('Network callbacks cannot be pickled for spawn; falling back to serial learning: %s',exc)
+            workers=1
     if path is not None:Path(path).parent.mkdir(parents=True,exist_ok=True)
     db=duckdb.connect(str(path) if path is not None else ':memory:')
     try:
@@ -641,31 +743,21 @@ def learn_network(data,frame,times,prior,X,c,fit_single,predict_logits,path=None
         bin_views=None
         if bin_plan is not None and not all_wt and (pending or return_bin_views):
             bin_views=prepare_bin_bootstrap(bin_plan,frame,prior,data,X_cell_factors,c)
-        payload=dict(data=data,frame=frame,times=times,prior=prior,X=X,c=c,bin_plan=bin_plan,bin_views=bin_views,
-                     X_cell_factors=X_cell_factors)
-        workers=c.get('_runtime_threads',1)
-        executor=None
-        if workers>1 and pending:
-            # Fork shares read-only count/design arrays; each worker limits BLAS to one thread.
-            import multiprocessing as mp
-            executor=ProcessPoolExecutor(max_workers=min(workers,len(pending)),mp_context=mp.get_context('fork'),initializer=_init_worker,initargs=(payload,))
-            # Bound pending result buffers; a slow early event cannot retain the whole network.
-            def results():
-                from concurrent.futures import wait,FIRST_COMPLETED
-                iterator=iter(pending);active={}
-                for e in iterator:
-                    active[executor.submit(_event_worker,e)]=e
-                    if len(active)>=2*workers:break
-                while active:
-                    done,_=wait(active,return_when=FIRST_COMPLETED)
-                    for future in done:
-                        active.pop(future);yield future.result()
-                        e=next(iterator,None)
-                        if e is not None:active[executor.submit(_event_worker,e)]=e
-            result_iterator=results()
-        else:
-            result_iterator=(event_relations(e,**payload,fit_single=fit_single,predict_logits=predict_logits) for e in pending)
-        try:
+        event_data={key:data[key] for key in ('C','offsets','events')}
+        payload=dict(data=event_data,frame=frame,times=times,prior=prior,X=X,c=c,bin_plan=bin_plan,bin_views=bin_views,
+                     X_cell_factors=X_cell_factors,fit_single=fit_single,predict_logits=predict_logits)
+        with ExitStack() as resources:
+            result_iterator=(event_relations(e,**payload) for e in pending)
+            if workers>1 and pending:
+                try:shared=resources.enter_context(_shared_event_payload(payload))
+                except OSError as exc:
+                    if exc.errno!=errno.ENOSPC:raise
+                    LOG.warning('Shared memory is full; falling back to serial network learning')
+                else:
+                    executor=ProcessPoolExecutor(max_workers=min(workers,len(pending)),mp_context=mp.get_context('spawn'),
+                                                 initializer=_init_worker,initargs=(shared,))
+                    resources.callback(executor.shutdown,wait=True,cancel_futures=True)
+                    result_iterator=_parallel_events(executor,pending,workers)
             for e,records in result_iterator:
                 db.execute('BEGIN TRANSACTION')
                 try:
@@ -682,8 +774,6 @@ def learn_network(data,frame,times,prior,X,c,fit_single,predict_logits,path=None
                     db.execute('COMMIT')
                 except BaseException:db.execute('ROLLBACK');raise
                 LOG.info('Single-relation network: event %s committed (%d candidates)',data['events'][e]['event'],len(records))
-        finally:
-            if executor:executor.shutdown(wait=True,cancel_futures=True)
         rank_relations(db,c)
         db.execute("UPDATE network_metadata SET value='selected' WHERE key='status'")
         db.execute('CHECKPOINT')

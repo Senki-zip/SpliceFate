@@ -1,0 +1,173 @@
+project_root: ..
+input:
+  genes: data/processed/NEMO_P21_author_20261117/genes
+  events: data/processed/NEMO_P21_author_20261117/events
+  database: data/external/mouse_rbp_unified_20261116/mouse_rbp.duckdb
+  fasta: ../reference_documents/refdata-cellranger-arc-mm10-2020-A-2.0.0/fasta/genome.fa
+  velocity_times: null
+  intron_counts: null
+assembly: mm10
+output: runs/NEMO_P21_splicefate_v2
+runtime:
+  python_binary: python
+  threads: 24
+execution:
+  stages:
+  - prepare
+  - fit
+  - simulate
+  event_limit: null
+  bootstrap: 0
+normalization:
+  target_sum: 100000
+  hvg_count: 3000
+  hvg_method: existing_seurat_v3_axis
+clustering:
+  enabled: true
+  cluster_key: cell_type
+  n_neighbors: 20
+  n_pcs: 20
+  resolution: 0.5
+  random_state: 42
+  min_cells_per_cluster: 50
+  fallback_pseudotime_method: dpt
+  paga:
+    enabled: false
+    connectivity_threshold: 0.08
+    min_cells_per_lineage: 50
+trajectory:
+  S_calibration: composition
+  method: dpt
+  root_cell: null
+  root_method: cytotrace
+  cytotrace:
+    source_dir: tools/CytoTRACE_official
+    rscript_binary: Rscript
+    seed: 42
+    enable_fast: true
+    ncores: 1
+    subsample_size: 1000
+  isolate_stages: []
+  splice_weight: 0.25
+  velocity_weight: 0.25
+  prior_strength: 2.0
+  min_shared_events: 10
+  reliability_events: 50
+  min_component_cells: 5
+priors:
+  targets:
+  - ALL
+  include_family_shared: true
+  max_partners_per_factor: 8
+  min_experiment_score: 400
+  allow_unspecified_association: false
+  window_bp: 100
+  motif_pvalue: 0.0001
+  min_event_cells: 8
+  min_event_molecules: 20
+  partner_hops: 1
+  extra_targets: []
+  restrict_partners_to_splicing_factors: true
+model:
+  response: spline
+  spline_knots: 0
+  state_ridge: 1.0
+  ridge: 10.0
+  interaction_ridge: 30.0
+  dm_concentration: 20.0
+  max_factors: 5
+  network_selection:
+    method: all_single_relations_then_weighted_quality
+    screening_mode: all_wt_penalized
+    min_partial_r2: 0.05
+    min_penalized_fit_gain: 0.0
+    min_response_score: 0.0
+    min_oob_fit_gain: 0.0
+    min_positive_gain_fraction: 0.6
+    min_stability: 0.3
+    bootstrap_repeats: 0
+    bootstrap_seed: 42
+    weights:
+      fit_gain: 0.8
+      stability: 0.0
+      response: 0.2
+    sparse_scaling:
+      enabled: true
+      reference_active_fraction: 0.25
+      exponent: 0.5
+      min_scale: 0.35
+      dof_floor_coef: 0.5
+      scale_selection_score: true
+  max_interactions: 2
+  state_dependent: false
+  isoform_state:
+    enabled: true
+    restrict_to_splicing_factors: true
+    max_events_per_factor: 1
+    max_branches: 4
+    min_branch_molecules: 20
+    min_branch_cells: 10
+    min_joint_cells: 20
+    min_joint_bins: 6
+    count_shrinkage: 2.0
+    ridge: 10.0
+  max_iterations: 400
+  collinearity_threshold: 0.95
+  support_neighbors: 10
+  support_distance_quantile: 0.95
+  min_conditional_residual_sd: 0.02
+  max_event_branches: 8
+  nuisance_covariates: []
+  selection_mode: all_passing_singles_hybrid
+  count_unit: integer_umi
+  factor_clustering:
+    enabled: true
+    correlation_threshold: 0.6
+    linkage: average
+    residualize_state: true
+    use_absolute_correlation: true
+    within_cluster_aggregation: complex_envelope
+    weighting_mode: redundancy_discount
+    deconfounding:
+      enabled: true
+      top_cluster_conditioning: true
+      max_condition_number: 15.0
+      min_marginal_slope: 1.0e-06
+      within_partition_guard: true
+      min_within_partition_corr: 0.1
+      within_partition_conflict_scale: 0.25
+      min_partition_rows: 6
+      temporal_lag_audit: true
+      temporal_max_lag: 5
+      temporal_reverse_penalty: 0.0
+      temporal_margin: 0.05
+  group_gates:
+    min_group_rows: 12
+    min_group_cell_ess: 30.0
+    min_group_effective_rows: 12.0
+    max_geometry_condition: 10000.0
+    min_group_oob_gain: 0.005
+    min_group_positive_gain_fraction: 0.6
+    min_group_penalized_gain: 0.05
+simulation:
+  target_sets:
+  - - Rbfox2
+  strengths:
+  - 0.0
+  - 0.5
+  - 1.0
+  max_rounds: 3
+  convergence_tolerance: 1.0e-06
+  divergence_limit: 10.0
+  max_chain_states: 128
+  structure_lambda: 10.0
+  structure_prior_strength: 1.0
+  write_unchanged_cells: false
+binning:
+  enabled: true
+  mode: fixed_gaussian
+  n_bins: 50
+  min_cells_per_bin: 10
+  overlap_factor: 2.0
+  min_support_cells: 5
+  min_oob_bins: 4

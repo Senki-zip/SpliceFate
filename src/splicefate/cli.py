@@ -1,6 +1,7 @@
 """Prepare -> fit -> simulate; every stage binds inputs and source versions."""
 from __future__ import annotations
 import argparse
+from contextvars import ContextVar
 import json
 import logging
 from pathlib import Path
@@ -12,8 +13,10 @@ from scipy.stats import spearmanr
 
 from .io import configuration,dump,load_data,provenance,digest
 from .binning import BinPlan,fit_bin_plan,settings as binning_settings
+from .runner import model_configuration
 
 LOG=logging.getLogger('splicefate')
+_verified_configuration=ContextVar('verified_configuration',default=None)
 
 
 def input_files(c):
@@ -35,10 +38,8 @@ def check_prepared(c):
     p=Path(c['output']);manifest=p/'provenance.json'
     if not manifest.is_file():raise ValueError('Prepared provenance missing; prepare the run first')
     saved=json.loads(manifest.read_text())
-    old=dict(saved['config']);new=dict(c)
-    old.pop('_config_path',None);new.pop('_config_path',None)
-    old.pop('_runtime_threads',None);new.pop('_runtime_threads',None)
-    if old!=new:raise ValueError('Configuration differs from prepared run; use a new output or prepare again')
+    if model_configuration(saved['config'])!=model_configuration(c):
+        raise ValueError('Configuration differs from prepared run; use a new output or prepare again')
     for file,sha in saved['inputs'].items():
         if digest(file)!=sha:raise ValueError('Prepared input changed: '+file)
     for file,sha in saved['source_sha256'].items():
@@ -77,7 +78,7 @@ def prepare(c):
              'isoform_contrasts':len(prior.get('composition_features',[])),
              'S_count_unit':data.get('S_count_unit','integer_umi'),
              'no_test_cells':True,'no_S_completion':True}
-    manifest=provenance(c,input_files(c))
+    manifest=provenance(model_configuration(c),input_files(c))
     manifest['prepare_generation']=uuid4().hex
     artifacts=['cells.tsv','prepared_arrays.npz','priors_meta.json','priors.duckdb','trajectory_diagnostics.json']
     if bin_plan is not None:artifacts.append('binning_diagnostics.json')
@@ -89,7 +90,8 @@ def prepare(c):
 
 
 def fitted_inputs(c):
-    p=check_prepared(c);data=load_data(c)
+    p=Path(c['output']) if _verified_configuration.get() is c else check_prepared(c)
+    data=load_data(c)
     frame=pd.read_csv(p/'cells.tsv',sep='\t',dtype={'cell':str,'batch':str,'stage':str,'branch':str,'leiden':str})
     if frame.cell.tolist()!=data['cells'].cell.tolist():raise ValueError('Prepared cell axis differs')
     from .storage import load_priors
@@ -111,7 +113,7 @@ def fit(c,event_limit=None):
     manifest=p/'provenance.json'
     if not plans and not manifest.exists():
         # Legacy in-memory providers supply and verify the fitted inputs themselves.
-        dump(manifest,{**provenance(c,()),'prepare_generation':uuid4().hex,'input_scope':'in_memory_fitted_inputs'})
+        dump(manifest,{**provenance(model_configuration(c),()),'prepare_generation':uuid4().hex,'input_scope':'in_memory_fitted_inputs'})
     prepared_provenance_sha256=digest(manifest)
     LOG.info('Learning and evaluating all candidate single relations; event_limit=%s',event_limit)
     network_path=p/'regulatory_network.duckdb'

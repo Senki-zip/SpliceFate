@@ -59,7 +59,7 @@ def reference_regions(gtf):
             if row[2] != 'exon':
                 continue
             attributes = dict(re.findall(r'(\w+) "([^"]*)"', row[8]))
-            gene = attributes['gene_id'].split('.')[0]
+            gene = re.sub(r'\.\d+(?=_PAR_Y$|$)', '', attributes['gene_id'])
             transcript = attributes['transcript_id']
             interval = (int(row[3])-1, int(row[4]))
             identity = (row[0], row[6])

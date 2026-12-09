@@ -44,6 +44,11 @@ def configuration(path):
     return config
 
 
+def _finite_number(value):
+    limit=float(np.finfo(float).max)
+    return type(value) in (int,float) and -limit<=value<=limit
+
+
 def validate_config(c):
     if not isinstance(c['clustering'].get('enabled',True),bool):
         raise ValueError('clustering.enabled must be true or false')
@@ -55,22 +60,53 @@ def validate_config(c):
         raise ValueError('trajectory.root_method must be stage or cytotrace')
     if c['trajectory'].get('root_method')=='cytotrace':
         cfg=c['trajectory']['cytotrace']
-        if cfg.get('ncores',1)<1 or cfg.get('subsample_size',1000)<2:
-            raise ValueError('Invalid official CytoTRACE worker/subsample settings')
+        for key,minimum,default in [('ncores',1,1),('subsample_size',2,1000)]:
+            value=cfg.get(key,default)
+            if type(value) is not int or value<minimum:
+                raise ValueError(f'trajectory.cytotrace.{key} must be an integer >= {minimum}')
     if 'assembly' in c['input']:
         raise ValueError('assembly belongs at the top level, not in input paths')
     if c['assembly'] not in ('mm10','hg38'): raise ValueError('Event adapter requires native mm10 or hg38; no implicit liftover')
     if c['model'].get('count_unit','integer_umi') not in ('integer_umi','author_fractional_umi_estimates'):
         raise ValueError('Unsupported model.count_unit')
-    for section, key in [('trajectory','splice_weight'), ('priors','motif_pvalue')]:
-        v=c[section][key]
-        if not 0 <= v <= 1: raise ValueError(f'{section}.{key} must be within [0,1]')
+    for section,values,minimums in [
+        ('normalization',c['normalization'],dict(hvg_count=1)),
+        ('clustering',c['clustering'],dict(n_neighbors=1,n_pcs=1,min_cells_per_cluster=1,random_state=0)),
+        ('clustering.paga',c['clustering']['paga'],dict(min_cells_per_lineage=1)),
+        ('trajectory',c['trajectory'],dict(min_shared_events=1,reliability_events=1,min_component_cells=1)),
+        ('priors',c['priors'],dict(max_partners_per_factor=1,window_bp=0,min_event_cells=1)),
+        ('model',c['model'],dict(max_iterations=1,max_factors=1,max_interactions=0)),
+    ]:
+        for key,minimum in minimums.items():
+            value=values.get(key)
+            if type(value) is not int or value<minimum:
+                raise ValueError(f'{section}.{key} must be an integer >= {minimum}')
+    for section,keys in [
+        ('normalization',('target_sum',)),
+        ('clustering',('resolution',)),
+        ('trajectory',('prior_strength',)),
+        ('priors',('min_event_molecules',)),
+        ('model',('ridge','interaction_ridge','state_ridge','dm_concentration')),
+    ]:
+        for key in keys:
+            value=c[section].get(key)
+            if not _finite_number(value) or value<=0:
+                raise ValueError(f'{section}.{key} must be finite and positive')
+    for section,key in [('priors','min_experiment_score'),('model','min_conditional_residual_sd')]:
+        value=c[section].get(key)
+        if not _finite_number(value) or value<0:
+            raise ValueError(f'{section}.{key} must be finite and nonnegative')
+    collinearity=c['model'].get('collinearity_threshold')
+    if not _finite_number(collinearity) or not 0<collinearity<=1:
+        raise ValueError('model.collinearity_threshold must be a finite number within (0,1]')
+    for section,key,v in [('trajectory','splice_weight',c['trajectory']['splice_weight']),
+                          ('priors','motif_pvalue',c['priors']['motif_pvalue']),
+                          ('trajectory','velocity_weight',c['trajectory'].get('velocity_weight',0)),
+                          ('clustering.paga','connectivity_threshold',
+                           c['clustering']['paga'].get('connectivity_threshold'))]:
+        if not _finite_number(v) or not 0<=v<=1:
+            raise ValueError(f'{section}.{key} must be a finite number within [0,1]')
     if c['model']['response'] not in ('linear','spline'): raise ValueError('response must be linear or spline')
-    for key in ['ridge','interaction_ridge','state_ridge','dm_concentration']:
-        if c['model'][key] <= 0: raise ValueError(f'{key} must be positive')
-    if (isinstance(c['model']['max_factors'],bool) or not isinstance(c['model']['max_factors'],int)
-            or c['model']['max_factors'] < 1 or c['model']['max_interactions'] < 0):
-        raise ValueError('Invalid model budget')
     from .binning import DEFAULTS as bin_defaults
     from .model import (ALL_STATE_COVARIATES, CLUSTER_DEFAULTS, DEFAULT_NUISANCE_COVARIATES,
                         DECONFOUNDING_DEFAULTS, GROUP_DEFAULTS)
@@ -223,34 +259,52 @@ def validate_config(c):
     if isinstance(threshold,bool) or not isinstance(threshold,(int,float)) or not np.isfinite(threshold) or threshold<0:
         raise ValueError('simulation.min_delta_threshold must be finite and nonnegative')
     if 'gene_limit' in c['simulation']:raise ValueError('simulation.gene_limit is retired; remove it')
-    for key in ['divergence_limit','convergence_tolerance']:
+    for key in ['divergence_limit','convergence_tolerance','structure_lambda','structure_prior_strength']:
         value=c['simulation'][key]
-        if isinstance(value,bool) or not isinstance(value,(int,float)) or not np.isfinite(value) or value<=0:
+        if not _finite_number(value) or value<=0:
             raise ValueError('simulation.'+key+' must be finite and positive')
-    if not 0<c['model']['support_distance_quantile']<=1:raise ValueError('Invalid support_distance_quantile')
+    quantile=model['support_distance_quantile']
+    if not _finite_number(quantile) or not 0<quantile<=1:
+        raise ValueError('model.support_distance_quantile must be a finite number within (0,1]')
     from .composition import settings
     iso_config=model.setdefault('isoform_state',{})
     if not isinstance(iso_config,dict):
         raise ValueError('model.isoform_state must be a mapping')
-    iso_config.setdefault('restrict_to_splicing_factors',True)
     iso=settings(c)
     if not isinstance(iso['restrict_to_splicing_factors'],bool):
         raise ValueError('model.isoform_state.restrict_to_splicing_factors must be boolean')
-    for key in ['max_events_per_factor','min_branch_molecules','min_branch_cells','min_joint_cells','ridge','count_shrinkage']:
-        if iso[key]<=0:raise ValueError('Positive model.isoform_state setting required: '+key)
-    if type(iso['min_joint_bins']) is not int or iso['min_joint_bins']<1:
-        raise ValueError('model.isoform_state.min_joint_bins must be a positive integer')
-    if iso['max_branches']<2:raise ValueError('Isoform groups require at least two branches')
-    if c['simulation']['max_rounds']<1 or c['simulation']['max_chain_states']<2:raise ValueError('Invalid cascade/structure budget')
-    if c['simulation']['structure_lambda']<=0 or c['simulation']['structure_prior_strength']<=0:raise ValueError('Positive structure penalties required')
-    if not 0<=c['trajectory'].get('velocity_weight',0)<=1:raise ValueError('velocity_weight must be within [0,1]')
+    for key in ('ridge','count_shrinkage','min_branch_molecules'):
+        if not _finite_number(iso[key]) or iso[key]<=0:
+            raise ValueError(f'model.isoform_state.{key} must be finite and positive')
+    for section,values,minimums in [
+        ('model.isoform_state',iso,dict(max_events_per_factor=1,
+            min_branch_cells=1,min_joint_cells=1,min_joint_bins=1,max_branches=2)),
+        ('simulation',c['simulation'],dict(max_rounds=1,max_chain_states=2)),
+    ]:
+        for key,minimum in minimums.items():
+            if type(values[key]) is not int or values[key]<minimum:
+                raise ValueError(f'{section}.{key} must be an integer >= {minimum}')
+    model['isoform_state']=iso
     if c['trajectory'].get('S_calibration','composition') not in ('composition','intron_phase','hybrid'):
         raise ValueError('S_calibration must be composition, intron_phase or hybrid')
     if c['trajectory'].get('S_calibration') in ('intron_phase','hybrid'):
-        ic=c['trajectory']['intron_phase']
-        if not 0<=ic['weight']<=1 or not 0<=ic['reference_quantile']<1:raise ValueError('Invalid intron calibration weights/quantile')
-        for key in ['min_gene_cells','min_region_counts','count_shrinkage','min_shared_genes','reliability_genes']:
-            if ic[key]<=0:raise ValueError('Positive intron support settings required: '+key)
+        ic=c['trajectory'].get('intron_phase')
+        if not isinstance(ic,Mapping) or not ic:
+            raise ValueError('trajectory.intron_phase must be a nonempty mapping')
+        support_keys=('min_gene_cells','min_region_counts','min_shared_genes','reliability_genes')
+        missing=set((*support_keys,'weight','reference_quantile','count_shrinkage'))-ic.keys()
+        if missing:
+            raise ValueError('Missing trajectory.intron_phase settings: '+', '.join(sorted(missing)))
+        weight,quantile=ic['weight'],ic['reference_quantile']
+        if not _finite_number(weight) or not 0<=weight<=1:
+            raise ValueError('trajectory.intron_phase.weight must be a finite number within [0,1]')
+        if not _finite_number(quantile) or not 0<=quantile<1:
+            raise ValueError('trajectory.intron_phase.reference_quantile must be a finite number within [0,1)')
+        for key in support_keys:
+            if type(ic[key]) is not int or ic[key]<1:
+                raise ValueError(f'trajectory.intron_phase.{key} must be a positive integer')
+        if not _finite_number(ic['count_shrinkage']) or ic['count_shrinkage']<=0:
+            raise ValueError('trajectory.intron_phase.count_shrinkage must be finite and positive')
 
 
 def provenance(c, inputs):
@@ -292,12 +346,16 @@ def load_data(c):
     rowmap=pd.Index(ec.cell).get_indexer(order)
     G=sparse.load_npz(gp/'gene_counts.npz').tocsr()
     # Event operations slice columns; CSC avoids rescanning every cell library.
-    C=sparse.load_npz(ep/'branch_counts.npz').tocsr()[rowmap].tocsc()
+    C=sparse.load_npz(ep/'branch_counts.npz')
+    C=C.tocsc() if np.array_equal(rowmap,np.arange(len(rowmap))) else C.tocsr()[rowmap].tocsc()
     offsets=np.load(ep/'branch_offsets.npy')
     events=json.loads((ep/'groups.json').read_text())
     if G.shape != (len(cells),len(genes)) or C.shape[0]!=len(cells): raise ValueError('Count axes differ')
     if len(offsets)!=len(events)+1 or offsets[0]!=0 or offsets[-1]!=C.shape[1] or np.any(np.diff(offsets)<2):
         raise ValueError('Invalid event branch offsets')
+    for e,event in enumerate(events):
+        if len(event['branches'])!=int(offsets[e+1]-offsets[e]):
+            raise ValueError(f'Event {e} branch count differs from branch offsets')
     fractional=c['model'].get('count_unit','integer_umi')=='author_fractional_umi_estimates'
     if fractional:
         meta=json.loads((gp/'quantification.json').read_text())
@@ -313,7 +371,7 @@ def load_data(c):
     scales=c['normalization']['target_sum']/library
     norms=ep/'normalization_factors.tsv'
     if norms.exists():
-        old=aligned_cells(pd.read_csv(norms,sep='\t'),list(cells.cell))
+        old=aligned_cells(pd.read_csv(norms,sep='\t',dtype={'cell':str}),list(cells.cell))
         if not np.array_equal(library,old['complete_gene_UMI_library'].values):
             raise ValueError('Complete library differs from established normalization')
     hvg=pd.read_csv(ep/'genes.tsv',sep='\t',dtype=str).gene.tolist()
